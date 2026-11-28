@@ -2,17 +2,31 @@
 <html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>开源资源库 | CudaBook</title>
-<meta name="description" content="按主题整理的开源仓库与官方文档入口，覆盖 PyTorch 底层、CUDA 内核、Triton 编译、量化、通信与多后端。">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>GPU 开源资源库：CUDA / Triton / PyTorch | CudaBook</title>
+<meta name="description" content="按主题整理 CUDA 内核、PyTorch 底层、Triton 编译、GEMM、FlashAttention、量化、通信和多后端开源项目与官方文档，支持分类筛选与搜索。">
+<meta name="theme-color" content="#06070b">
+<meta name="color-scheme" content="dark light">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:site_name" content="CudaBook">
+<meta property="og:title" content="GPU 开源资源库：CUDA / Triton / PyTorch | CudaBook">
+<meta property="og:description" content="按主题整理 CUDA 内核、PyTorch 底层、Triton 编译、GEMM、FlashAttention、量化、通信和多后端开源项目与官方文档，支持分类筛选与搜索。">
+<meta property="og:url" content="https://www.cudabook.com/resources.html">
+<meta name="twitter:card" content="summary">
+<link rel="canonical" href="https://www.cudabook.com/resources.html">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/style.css">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://www.cudabook.com/#website","url":"https://www.cudabook.com/","name":"CudaBook","inLanguage":"zh-CN"},{"@type":"WebPage","@id":"https://www.cudabook.com/resources.html#webpage","url":"https://www.cudabook.com/resources.html","name":"GPU 开源资源库：CUDA / Triton / PyTorch | CudaBook","isPartOf":{"@id":"https://www.cudabook.com/#website"},"inLanguage":"zh-CN","description":"按主题整理 CUDA 内核、PyTorch 底层、Triton 编译、量化、通信和多后端开源项目及官方文档。"},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"首页","item":"https://www.cudabook.com/"},{"@type":"ListItem","position":2,"name":"资源库","item":"https://www.cudabook.com/resources.html"}]}]}
+</script>
 </head>
 <body data-page="resources">
 <div id="app-header"></div>
 
-<main class="page">
+<main class="page" id="main-content" tabindex="-1">
   <div class="wrap">
-    <div class="crumb"><a href="index.html">首页</a><span>/</span><span style="color:var(--txt-2)">资源库</span></div>
+    <nav class="crumb" aria-label="面包屑"><a href="index.html">首页</a><span aria-hidden="true">/</span><span aria-current="page">资源库</span></nav>
 
     <div class="pg-head">
       <div class="kicker">OPEN SOURCE · CURATED LINKS</div>
@@ -21,7 +35,7 @@
     </div>
 
     <div class="toolbar">
-      <input class="inp" id="resQ" placeholder="搜索：FlagGems / CUTLASS / Dispatcher / 昇腾 …" style="max-width:420px">
+      <input class="inp" id="resQ" type="search" aria-label="搜索开源资源" placeholder="搜索：FlagGems / CUTLASS / Dispatcher / 昇腾 …" style="max-width:420px">
       <button type="button" class="chip" id="resClear" hidden>清空搜索</button>
       <span class="spacer"></span>
       <span class="res-result-count muted mono" id="resCount" role="status" aria-live="polite"></span>

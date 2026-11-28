@@ -43,15 +43,21 @@
   const PAGE = document.body.dataset.page || 'home';
 
   /* ---------- theme ---------- */
+  function syncThemeColor(theme) {
+    const meta = $('meta[name="theme-color"]');
+    if (meta) meta.content = theme === 'dark' ? '#06070b' : '#f6f7fb';
+  }
   function initTheme() {
     const saved = store.get('theme', 'dark');
     const t = saved === 'light' ? 'light' : 'dark';
     document.documentElement.dataset.theme = t;
+    syncThemeColor(t);
     return t;
   }
   function toggleTheme() {
     const t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.dataset.theme = t;
+    syncThemeColor(t);
     store.set('theme', t);
     const button = $('#themeBtn');
     if (button) {
@@ -65,12 +71,18 @@
     const host = $('#app-header');
     if (!host) return;
     host.innerHTML = `
+      <a class="skip-link" href="#main-content">跳到主要内容</a>
       <header class="hdr">
         <div class="hdr-in">
           <a class="brand" href="index.html"><span class="mark">CB</span><span>Cuda<span class="grad">Book</span></span></a>
           <nav class="nav" aria-label="主导航">${NAV.map(([u, l, k]) => `<a href="${u}" class="${PAGE === k ? 'on' : ''}"${PAGE === k ? ' aria-current="page"' : ''}>${l}</a>`).join('')}</nav>
           <div class="hdr-right">
-            <button class="search-trig" id="searchTrig" type="button"><span>搜索章节 / 算子 / 资源</span><span class="kbd">${/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'}</span></button>
+            <button class="search-trig" id="searchTrig" type="button" aria-label="搜索章节、算子与资源" aria-haspopup="dialog">
+              <span class="search-label">搜索章节 / 算子 / 资源</span><span class="search-icon" aria-hidden="true">⌕</span><span class="kbd" aria-hidden="true">${/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'}</span>
+            </button>
+            <button class="icon-btn bookmark-trig" id="bookmarkTrig" type="button" aria-label="打开学习中心：学习进度与书签" title="学习中心">
+              <span aria-hidden="true">☆</span><span class="bookmark-badge" id="bookmarkBadge" hidden></span>
+            </button>
             <button class="share-btn" id="shareTrig" type="button" aria-label="分享当前页面"><span aria-hidden="true">↗</span> 分享</button>
             <button class="icon-btn" id="themeBtn" type="button" title="切换主题" aria-label="${document.documentElement.dataset.theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}" aria-pressed="${document.documentElement.dataset.theme === 'light'}">◐</button>
           </div>
@@ -78,6 +90,7 @@
       </header>`;
     $('#themeBtn').addEventListener('click', toggleTheme);
     $('#searchTrig').addEventListener('click', openSearch);
+    $('#bookmarkTrig').addEventListener('click', openLearningPanel);
     $('#shareTrig').addEventListener('click', shareSite);
   }
   async function shareSite() {
@@ -115,15 +128,192 @@
             <a href="bench.html">跑分库</a><a href="resources.html">开源资源</a><a href="chapters.html?open=c16">底层入口</a>
           </div>
           <div>
-            <h4>说明</h4>
+            <h4>联系与说明</h4>
             <p style="margin:0;font-size:12.5px">独立技术笔记站，与 NVIDIA 无隶属或授权关系。CUDA 为 NVIDIA 商标，本站仅指其技术后端。</p>
+            <p style="margin:10px 0 0;font-size:12.5px">开源协作与内容反馈：<a class="ftr-contact" href="mailto:ascend@gudabook.com">ascend@gudabook.com</a></p>
           </div>
         </div>
         <div class="ftr-btm">
-          <span>© 2026 CudaBook · 个人学习与分享</span>
+          <span>© 2026 CudaBook · 开源 GPU 技术知识库</span>
           <span class="mono">built for reproducible numbers</span>
         </div>
       </footer>`;
+  }
+
+  let learningPanel, learningBackdrop, learningReturnFocus;
+  function bookmarkCatalog() {
+    return [
+      ...D.chapters.map(c => ({
+        id: 'chapter:' + c.id,
+        type: `第 ${c.n} 章`,
+        title: c.title,
+        desc: c.gate,
+        href: `chapters.html?open=${encodeURIComponent(c.id)}`
+      })),
+      ...D.kernels.map(k => ({
+        id: 'kernel:' + k.id,
+        type: '算子实验',
+        title: k.name,
+        desc: k.sub,
+        href: `kernel.html#${encodeURIComponent(k.id)}`
+      })),
+      ...D.resources.map(r => ({
+        id: 'resource:' + r.url,
+        type: r.cat,
+        title: r.name,
+        desc: r.desc,
+        href: r.url,
+        external: true
+      }))
+    ];
+  }
+  function bookmarkSet() {
+    const saved = store.get('bookmarks', []);
+    const validIds = new Set(bookmarkCatalog().map(item => item.id));
+    return new Set(Array.isArray(saved) ? saved.filter(id => typeof id === 'string' && validIds.has(id)) : []);
+  }
+  function bookmarkControl(id, title, saved = bookmarkSet()) {
+    const active = saved.has(id);
+    return `<button class="chip bookmark-toggle ${active ? 'on' : ''}" type="button" data-bookmark="${esc(id)}" data-bookmark-title="${esc(title)}" aria-pressed="${active}" aria-label="${active ? '从书签中移除' : '添加到书签'}：${esc(title)}">
+      <span class="bookmark-icon" aria-hidden="true">${active ? '★' : '☆'}</span><span class="bookmark-label">${active ? '已收藏' : '加入书签'}</span>
+    </button>`;
+  }
+  function syncBookmarkButtons() {
+    const saved = bookmarkSet();
+    $$('[data-bookmark]').forEach(button => {
+      const active = saved.has(button.dataset.bookmark);
+      button.classList.toggle('on', active);
+      button.setAttribute('aria-pressed', String(active));
+      button.setAttribute('aria-label', `${active ? '从书签中移除' : '添加到书签'}：${button.dataset.bookmarkTitle}`);
+      const icon = $('.bookmark-icon', button);
+      const label = $('.bookmark-label', button);
+      if (icon) icon.textContent = active ? '★' : '☆';
+      if (label) label.textContent = active ? '已收藏' : '加入书签';
+    });
+  }
+  function updateBookmarkList() {
+    const list = $('#bookmarkList');
+    if (!list) return;
+    const catalogue = bookmarkCatalog();
+    const saved = bookmarkSet();
+    const items = [...saved].reverse().map(id => catalogue.find(item => item.id === id)).filter(Boolean);
+    list.innerHTML = items.length ? items.map(item => `
+      <article class="bookmark-item">
+        <a class="bookmark-item-link" href="${esc(item.href)}"${item.external ? ' target="_blank" rel="noopener noreferrer"' : ''}>
+          <span class="bookmark-item-type">${esc(item.type)}</span>
+          <strong>${esc(item.title)}</strong>
+          <span class="bookmark-item-desc">${esc(item.desc)}</span>
+        </a>
+        <button class="bookmark-remove" type="button" data-unbookmark="${esc(item.id)}" aria-label="从书签中移除：${esc(item.title)}">移除</button>
+      </article>`).join('') : '<p class="bookmark-empty">还没有收藏内容。浏览章节、算子实验或资源库时，点击“加入书签”即可保存到这里。</p>';
+    const count = $('#bookmarkTotal');
+    if (count) count.textContent = `${items.length} 项`;
+    const badge = $('#bookmarkBadge');
+    if (badge) {
+      badge.hidden = items.length === 0;
+      badge.textContent = items.length > 99 ? '99+' : String(items.length);
+    }
+    const trigger = $('#bookmarkTrig');
+    if (trigger) trigger.setAttribute('aria-label', `打开学习中心：学习进度与书签（${items.length} 项书签）`);
+    syncBookmarkButtons();
+  }
+  function updateLearningPanel() {
+    updateProgressRing();
+    const skill = skillProgress();
+    const skillLabel = $('#learningSkillLabel');
+    if (skillLabel) skillLabel.textContent = `能力自评：${skill.done} / ${skill.total} 项（${skill.percent}%）`;
+    updateBookmarkList();
+  }
+  function toggleBookmark(id) {
+    const item = bookmarkCatalog().find(entry => entry.id === id);
+    if (!item) {
+      console.error('Cannot update unknown bookmark:', id);
+      toast('无法更新此书签，请刷新页面后重试');
+      return;
+    }
+    const saved = bookmarkSet();
+    const removing = saved.has(id);
+    removing ? saved.delete(id) : saved.add(id);
+    store.set('bookmarks', [...saved]);
+    updateBookmarkList();
+    toast(removing ? '已从书签移除' : '已加入书签');
+  }
+  function buildLearningPanel() {
+    learningBackdrop = document.createElement('div');
+    learningBackdrop.className = 'drawer-bg';
+    learningBackdrop.setAttribute('aria-hidden', 'true');
+    learningPanel = document.createElement('aside');
+    learningPanel.className = 'drawer learning-drawer';
+    learningPanel.id = 'learningDrawer';
+    learningPanel.setAttribute('role', 'dialog');
+    learningPanel.setAttribute('aria-modal', 'true');
+    learningPanel.setAttribute('aria-labelledby', 'learningTitle');
+    learningPanel.setAttribute('aria-hidden', 'true');
+    learningPanel.inert = true;
+    learningPanel.innerHTML = `
+      <button class="icon-btn close" type="button" aria-label="关闭学习中心">×</button>
+      <div class="kicker">LEARNING SPACE</div>
+      <h2 id="learningTitle">学习中心</h2>
+      <p class="learning-storage-note">进度与书签仅保存在此浏览器中，不会上传或跨设备同步。清除本站数据后将无法恢复。</p>
+      <section class="learning-section" aria-labelledby="learningProgressTitle">
+        <div class="learning-section-head">
+          <h3 id="learningProgressTitle">学习进度</h3>
+          <a href="chapters.html">查看章节 →</a>
+        </div>
+        <div class="learning-progress">
+          <div class="ring" data-ring style="--p:0"><b>0%</b></div>
+          <div>
+            <strong id="learningProgressLabel">0 / 24 章已完成</strong>
+            <p id="learningSkillLabel">能力自评：0 / 32 项</p>
+            <a class="chip" id="continueLearning" href="chapters.html">开始学习 →</a>
+          </div>
+        </div>
+      </section>
+      <section class="learning-section" aria-labelledby="bookmarkTitle">
+        <div class="learning-section-head">
+          <h3 id="bookmarkTitle">我的书签</h3>
+          <span class="muted mono" id="bookmarkTotal" role="status" aria-live="polite">0 项</span>
+        </div>
+        <div class="bookmark-list" id="bookmarkList"></div>
+      </section>`;
+    document.body.append(learningBackdrop, learningPanel);
+    $('.close', learningPanel).addEventListener('click', closeLearningPanel);
+    learningBackdrop.addEventListener('click', closeLearningPanel);
+    learningPanel.addEventListener('click', e => {
+      const remove = e.target.closest('[data-unbookmark]');
+      if (remove) {
+        toggleBookmark(remove.dataset.unbookmark);
+        ($('[data-unbookmark]', learningPanel) || $('.close', learningPanel))?.focus();
+        return;
+      }
+      if (e.target.closest('.bookmark-item-link')) closeLearningPanel();
+    });
+    document.addEventListener('click', e => {
+      const button = e.target.closest('[data-bookmark]');
+      if (button) toggleBookmark(button.dataset.bookmark);
+    });
+    updateLearningPanel();
+  }
+  function openLearningPanel() {
+    if (!learningPanel) return;
+    closeSearch();
+    learningReturnFocus = $('#bookmarkTrig');
+    learningPanel.inert = false;
+    learningPanel.setAttribute('aria-hidden', 'false');
+    learningPanel.classList.add('on');
+    learningBackdrop.classList.add('on');
+    document.body.classList.add('drawer-open');
+    updateLearningPanel();
+    $('.close', learningPanel).focus();
+  }
+  function closeLearningPanel() {
+    if (!learningPanel?.classList.contains('on')) return;
+    learningPanel.classList.remove('on');
+    learningBackdrop.classList.remove('on');
+    learningPanel.setAttribute('aria-hidden', 'true');
+    learningPanel.inert = true;
+    document.body.classList.remove('drawer-open');
+    (learningReturnFocus?.isConnected ? learningReturnFocus : $('#bookmarkTrig'))?.focus();
   }
 
   /* ---------- toast ---------- */
@@ -149,8 +339,12 @@
     smEl.setAttribute('aria-modal', 'true');
     smEl.setAttribute('aria-label', '站内搜索');
     smEl.setAttribute('aria-hidden', 'true');
+    smEl.inert = true;
     smEl.innerHTML = `<div class="sm-box">
-        <input id="smInput" placeholder="搜索：Dispatcher / FA2 / MoE / TileLang …" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="smRes" aria-expanded="true">
+        <div class="sm-top">
+          <input id="smInput" aria-label="搜索章节、算子和资源" placeholder="搜索：Dispatcher / FA2 / MoE / TileLang …" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="smRes" aria-expanded="true">
+          <button class="sm-close" type="button" aria-label="关闭搜索">×</button>
+        </div>
         <div class="sm-res" id="smRes" role="listbox" aria-label="搜索结果"></div>
         <div style="padding:10px 20px;font-size:11.5px;color:var(--mut);display:flex;gap:14px" class="mono">
           <span>↑↓ 选择</span><span>Enter 跳转</span><span>Esc 关闭</span></div>
@@ -158,6 +352,7 @@
     document.body.appendChild(smEl);
     smInput = $('#smInput', smEl); smRes = $('#smRes', smEl);
     smEl.addEventListener('click', e => { if (e.target === smEl) closeSearch(); });
+    $('.sm-close', smEl).addEventListener('click', closeSearch);
     smInput.addEventListener('input', () => runSearch(smInput.value));
     smInput.addEventListener('keydown', e => {
       if (e.key === 'ArrowDown' && results.length) { selIdx = Math.min(selIdx + 1, results.length - 1); paintSel(); e.preventDefault(); }
@@ -180,7 +375,9 @@
   }
   const IDX = index();
   function openSearch() {
+    closeLearningPanel();
     searchReturnFocus = document.activeElement;
+    smEl.inert = false;
     smEl.classList.add('on');
     smEl.setAttribute('aria-hidden', 'false');
     smInput.value = '';
@@ -191,6 +388,7 @@
     if (!smEl.classList.contains('on')) return;
     smEl.classList.remove('on');
     smEl.setAttribute('aria-hidden', 'true');
+    smEl.inert = true;
     (searchReturnFocus?.isConnected ? searchReturnFocus : $('#searchTrig'))?.focus();
   }
   function runSearch(q) {
@@ -282,6 +480,7 @@
     const build = (preserveOpen = false) => {
       const openIds = new Set(preserveOpen ? $$('.chapter.open', wrap).map(ch => ch.dataset.id) : []);
       const done = progressSet();
+      const bookmarks = bookmarkSet();
       const list = D.chapters.filter(c => filterPart === 'all' || c.part === filterPart);
       wrap.innerHTML = list.map(c => `
         <article class="chapter" id="${c.id}" data-id="${c.id}">
@@ -298,10 +497,11 @@
             <div class="ch-inner">
               <ul class="sec-list">${c.sections.map(s => `<li><span class="sn">${s.n}</span><span>${esc(s.t)}</span></li>`).join('')}</ul>
               <div class="gate"><b>章门</b> · ${esc(c.gate)}</div>
-              <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px">
-                <button class="chip ${done.has(c.id) ? 'on' : ''}" type="button" aria-pressed="${done.has(c.id)}" data-mark="${c.id}" style="display:inline-flex;gap:8px;align-items:center">
-                  <span>${done.has(c.id) ? '✓' : '○'}</span> 标记为已完成
+              <div class="chapter-actions">
+                <button class="chip ${done.has(c.id) ? 'on' : ''}" type="button" aria-label="${done.has(c.id) ? '取消' : '标记'}第 ${c.n} 章${done.has(c.id) ? '已完成' : '为已完成'}" aria-pressed="${done.has(c.id)}" data-mark="${c.id}" style="display:inline-flex;gap:8px;align-items:center">
+                  <span aria-hidden="true">${done.has(c.id) ? '✓' : '○'}</span> ${done.has(c.id) ? '取消已完成' : '标记为已完成'}
                 </button>
+                ${bookmarkControl('chapter:' + c.id, `第 ${c.n} 章：${c.title}`, bookmarks)}
                 <a class="chip" href="kernel.html">去算子页看对应实验 →</a>
                 <a class="chip" href="resources.html">相关开源资源 →</a>
               </div>
@@ -368,9 +568,24 @@
   }
   function updateProgressRing() {
     const rings = $$('[data-ring]'); if (!rings.length) return;
-    const done = progressSet().size, total = D.chapters.length, p = Math.round(done / total * 100);
+    const completed = progressSet();
+    const done = completed.size, total = D.chapters.length, p = Math.round(done / total * 100);
     rings.forEach(r => { r.style.setProperty('--p', p); $('b', r).textContent = p + '%'; });
     const lab = $('#ringLabel'); if (lab) lab.textContent = `${done} / ${total} 章已完成`;
+    const learningLabel = $('#learningProgressLabel');
+    if (learningLabel) learningLabel.textContent = `${done} / ${total} 章已完成`;
+    const next = D.chapters.find(chapter => !completed.has(chapter.id));
+    const continueLink = $('#continueLearning');
+    if (continueLink) {
+      continueLink.href = next ? `chapters.html?open=${encodeURIComponent(next.id)}` : 'chapters.html';
+      continueLink.textContent = next ? `继续：第 ${next.n} 章 →` : '全部完成 · 回顾章节 →';
+    }
+  }
+  function skillProgress(saved = store.get('skills', {})) {
+    const values = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+    const total = D.skills.reduce((sum, skill) => sum + skill.levels.length, 0);
+    const done = D.skills.reduce((sum, skill, index) => sum + skill.levels.filter((_, level) => values[index + '-' + level]).length, 0);
+    return { done, total, percent: total ? Math.round(done / total * 100) : 0 };
   }
 
   /* ---------- kernel page ---------- */
@@ -379,6 +594,7 @@
     tabs.innerHTML = D.kernels.map((k, i) => `<button type="button" data-k="${k.id}" class="${i === 0 ? 'on' : ''}" aria-pressed="${i === 0}">${esc(k.name)}</button>`).join('');
     const paint = (id) => {
       const k = D.kernels.find(x => x.id === id) || D.kernels[0];
+      const bookmarks = bookmarkSet();
       panel.innerHTML = `
         <div class="grid g2" style="align-items:start">
           <div>
@@ -386,6 +602,7 @@
             <h2 style="margin:10px 0 8px">${esc(k.sub)}</h2>
             <p class="lead" style="margin:0 0 18px">${esc(k.peak)}</p>
             <div class="badge-row"><span class="badge acc mono">${esc(k.shape)}</span><span class="badge mono">阶梯 · % of peak</span></div>
+            <div class="kernel-actions">${bookmarkControl('kernel:' + k.id, k.name, bookmarks)}</div>
             <div class="ladder" style="margin-top:22px">
               ${k.ladder.map((r, i) => `
                 <button type="button" class="rung" data-rung aria-expanded="false">
@@ -553,11 +770,11 @@
         ring();
       };
       const ring = () => {
-        const total = D.skills.reduce((sum, skill) => sum + skill.levels.length, 0);
-        const done = D.skills.reduce((sum, skill, si) => sum + skill.levels.filter((_, li) => saved[si + '-' + li]).length, 0);
-        const p = Math.round(done / total * 100);
-        const r = $('#skillRing'); if (r) { r.style.setProperty('--p', p); $('b', r).textContent = p + '%'; }
+        const { done, total, percent } = skillProgress(saved);
+        const r = $('#skillRing'); if (r) { r.style.setProperty('--p', percent); $('b', r).textContent = percent + '%'; }
         const l = $('#skillLabel'); if (l) l.textContent = done + ' / ' + total + ' 项';
+        const learningLabel = $('#learningSkillLabel');
+        if (learningLabel) learningLabel.textContent = `能力自评：${done} / ${total} 项（${percent}%）`;
       };
       paint();
     }
@@ -578,6 +795,7 @@
       }).join('');
     let cat = 'all', q = '';
     const paint = () => {
+      const bookmarks = bookmarkSet();
       const rows = D.resources.filter(r => (cat === 'all' || r.cat === cat) && (!q || (r.name + r.desc + r.cat).toLowerCase().includes(q)));
       wrap.innerHTML = rows.map(r => `
         <div class="res">
@@ -587,6 +805,7 @@
             <div class="u">${esc(r.url)}</div>
           </div>
           <div class="res-actions">
+            ${bookmarkControl('resource:' + r.url, r.name, bookmarks)}
             <a class="chip" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">打开 ↗</a>
             <button type="button" class="chip" data-copy="${esc(r.url)}">复制链接</button>
           </div>
@@ -667,6 +886,7 @@
     buildHeader();
     buildFooter();
     buildSearch();
+    buildLearningPanel();
     bindCopy();
     const p = PAGE;
     if (p === 'home') renderHome();
@@ -686,7 +906,13 @@
         if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
         else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
       }
-      if (e.key === 'Escape') closeSearch();
+      if (learningPanel?.classList.contains('on') && e.key === 'Tab') {
+        const focusable = $$('a[href], button', learningPanel).filter(el => !el.disabled);
+        const first = focusable[0], last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+      }
+      if (e.key === 'Escape') { closeSearch(); closeLearningPanel(); }
     });
   }
   document.addEventListener('DOMContentLoaded', boot);

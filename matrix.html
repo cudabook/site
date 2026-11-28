@@ -2,17 +2,31 @@
 <html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>环境与能力矩阵 | CudaBook</title>
-<meta name="description" content="PyTorch × CUDA × Triton 兼容矩阵、国产九家软件栈对照、八算子四级能力自测。">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>GPU 环境兼容与软件栈矩阵：PyTorch / CUDA | CudaBook</title>
+<meta name="description" content="查看 PyTorch、CUDA、Triton 与国产加速器软件栈的示意兼容矩阵，并按 GEMM、Attention 等八类算子进行能力自评；组合支持情况请以官方文档为准。">
+<meta name="theme-color" content="#06070b">
+<meta name="color-scheme" content="dark light">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:site_name" content="CudaBook">
+<meta property="og:title" content="GPU 环境兼容与软件栈矩阵：PyTorch / CUDA | CudaBook">
+<meta property="og:description" content="查看 PyTorch、CUDA、Triton 与国产加速器软件栈的示意兼容矩阵，并按 GEMM、Attention 等八类算子进行能力自评；组合支持情况请以官方文档为准。">
+<meta property="og:url" content="https://www.cudabook.com/matrix.html">
+<meta name="twitter:card" content="summary">
+<link rel="canonical" href="https://www.cudabook.com/matrix.html">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/style.css">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://www.cudabook.com/#website","url":"https://www.cudabook.com/","name":"CudaBook","inLanguage":"zh-CN"},{"@type":"WebPage","@id":"https://www.cudabook.com/matrix.html#webpage","url":"https://www.cudabook.com/matrix.html","name":"GPU 环境兼容与软件栈矩阵：PyTorch / CUDA | CudaBook","isPartOf":{"@id":"https://www.cudabook.com/#website"},"inLanguage":"zh-CN","description":"PyTorch、CUDA、Triton 与国产加速器软件栈的示意兼容矩阵和算子能力自评。"},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"首页","item":"https://www.cudabook.com/"},{"@type":"ListItem","position":2,"name":"矩阵","item":"https://www.cudabook.com/matrix.html"}]}]}
+</script>
 </head>
 <body data-page="matrix">
 <div id="app-header"></div>
 
-<main class="page">
+<main class="page" id="main-content" tabindex="-1">
   <div class="wrap">
-    <div class="crumb"><a href="index.html">首页</a><span>/</span><span style="color:var(--txt-2)">矩阵</span></div>
+    <nav class="crumb" aria-label="面包屑"><a href="index.html">首页</a><span aria-hidden="true">/</span><span aria-current="page">矩阵</span></nav>
 
     <div class="pg-head">
       <div class="kicker">MATRIX · ENV × CAPABILITY</div>
@@ -29,7 +43,7 @@
       <div class="notice">
         <div><b>数据状态</b><div style="margin-top:6px">下表为交互与版式演示数据，不是实测结果，也不代表官方支持或不支持声明。CUDA、驱动、操作系统与框架小版本都会改变兼容性；请以对应厂商发布说明及目标环境实测为准。</div></div>
       </div>
-      <div class="tbl-wrap">
+      <div class="tbl-wrap" tabindex="0" role="region" aria-label="框架与 CUDA 环境矩阵，可横向滚动">
         <table>
           <thead><tr id="envHead"></tr></thead>
           <tbody id="envBody"></tbody>
@@ -55,7 +69,7 @@
         <a class="chip" href="chapters.html?open=c20">第 20 章：国产适配总览 →</a>
       </div>
       <p class="muted" style="font-size:12.6px;margin:-12px 0 14px">组件名称为代表性示例，不构成产品支持或性能承诺；具体能力、命名与许可请以各厂商当前官方文档为准。</p>
-      <div class="tbl-wrap">
+      <div class="tbl-wrap" tabindex="0" role="region" aria-label="国产加速器软件栈对照表，可横向滚动">
         <table>
           <thead><tr><th>厂商</th><th>编程语言 / 编译器</th><th>算子库</th><th>通信库</th><th>PyTorch 接入点</th></tr></thead>
           <tbody>

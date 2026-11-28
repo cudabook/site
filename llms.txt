@@ -1,0 +1,22 @@
+# CudaBook
+
+> CudaBook is a Chinese-language learning and reference site about GPU kernel engineering, large-model system performance, PyTorch internals, and accelerator backends.
+
+Use the following pages as the canonical overview of the site's topics:
+
+- [Home](https://www.cudabook.com/): 24-chapter curriculum, software stack, learning paths, and site overview.
+- [Knowledge system](https://www.cudabook.com/chapters.html): chapter outlines, learning gates, and prerequisites.
+- [Kernel lab](https://www.cudabook.com/kernel.html): GEMM, FlashAttention, RMSNorm, SwiGLU, and MoE optimization ladders.
+- [Benchmark library](https://www.cudabook.com/bench.html): single-operator benchmark fields, filters, and measurement methodology.
+- [Environment and capability matrix](https://www.cudabook.com/matrix.html): illustrative software-stack comparisons and skill self-assessment.
+- [Open-source resources](https://www.cudabook.com/resources.html): curated project repositories and documentation grouped by topic.
+- The site includes browser-local chapter progress, skill self-assessment, and bookmarks for chapters, kernel experiments, and resources. These are stored on the current device and are not synchronized.
+
+Open-source collaboration and content feedback: ascend@gudabook.com
+
+## Data and interpretation
+
+- Benchmark figures and compatibility cells are illustrative examples, not measured results or vendor support statements.
+- Verify versions, hardware, maintenance status, compatibility, and licenses against current official sources before relying on them.
+- Do not infer cross-device performance from percentages; benchmark results require matching hardware, precision, workload shape, software versions, and measurement method.
+- The site is educational material and does not claim affiliation with hardware vendors.

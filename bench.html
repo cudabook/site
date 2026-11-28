@@ -2,21 +2,35 @@
 <html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>跑分库 · 单算子实测 | CudaBook</title>
-<meta name="description" content="按卡型、精度、算子筛选的单算子跑分库，支持排序、搜索与 CSV 导出。">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>GPU 算子跑分库：单算子性能基准与测量口径 | CudaBook</title>
+<meta name="description" content="GPU 单算子性能基准库：按硬件、精度、算子与 shape 筛选和排序，支持关键字搜索与 CSV 导出；演示数据明确标注，避免被当作实测结论。">
+<meta name="theme-color" content="#06070b">
+<meta name="color-scheme" content="dark light">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:site_name" content="CudaBook">
+<meta property="og:title" content="GPU 算子跑分库：单算子性能基准与测量口径 | CudaBook">
+<meta property="og:description" content="GPU 单算子性能基准库：按硬件、精度、算子与 shape 筛选和排序，支持关键字搜索与 CSV 导出；演示数据明确标注，避免被当作实测结论。">
+<meta property="og:url" content="https://www.cudabook.com/bench.html">
+<meta name="twitter:card" content="summary">
+<link rel="canonical" href="https://www.cudabook.com/bench.html">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/style.css">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://www.cudabook.com/#website","url":"https://www.cudabook.com/","name":"CudaBook","inLanguage":"zh-CN"},{"@type":"WebPage","@id":"https://www.cudabook.com/bench.html#webpage","url":"https://www.cudabook.com/bench.html","name":"GPU 算子跑分库：单算子性能基准与测量口径 | CudaBook","isPartOf":{"@id":"https://www.cudabook.com/#website"},"inLanguage":"zh-CN","description":"按硬件、精度、算子与 shape 浏览和筛选单算子性能记录；演示数据明确标注。"},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"首页","item":"https://www.cudabook.com/"},{"@type":"ListItem","position":2,"name":"跑分库","item":"https://www.cudabook.com/bench.html"}]}]}
+</script>
 </head>
 <body data-page="bench">
 <div id="app-header"></div>
 
-<main class="page">
+<main class="page" id="main-content" tabindex="-1">
   <div class="wrap">
-    <div class="crumb"><a href="index.html">首页</a><span>/</span><span style="color:var(--txt-2)">跑分库</span></div>
+    <nav class="crumb" aria-label="面包屑"><a href="index.html">首页</a><span aria-hidden="true">/</span><span aria-current="page">跑分库</span></nav>
 
     <div class="pg-head">
       <div class="kicker">BENCH DB · ONE OPERATOR AT A TIME</div>
-      <h1 style="margin-top:12px">跑分库：同一口径下的单算子实测</h1>
+      <h1 style="margin-top:12px">跑分库：同一口径下的单算子记录</h1>
       <p class="lead" style="margin-top:14px">只记录「卡型 × 精度 × shape × 实现」四维齐全的数据。缺一维的记录不进库——因为缺一维就无法复现。</p>
     </div>
 
@@ -34,7 +48,7 @@
       <button class="btn btn-ghost" id="csvBtn" style="height:38px;padding:0 14px;font-size:13px">导出 CSV</button>
     </div>
 
-    <div class="tbl-wrap">
+    <div class="tbl-wrap" tabindex="0" role="region" aria-label="单算子性能记录表，可横向滚动">
       <table>
         <thead>
           <tr>
@@ -60,7 +74,7 @@
 
     <section class="section">
       <div class="section-head"><div><div class="kicker">FIELD SPEC</div><h2 style="margin-top:10px">入库字段与校验规则</h2></div></div>
-      <div class="tbl-wrap">
+      <div class="tbl-wrap" tabindex="0" role="region" aria-label="跑分库字段规范表，可横向滚动">
         <table>
           <thead><tr><th>字段</th><th>含义</th><th>必填</th><th>校验</th></tr></thead>
           <tbody>
