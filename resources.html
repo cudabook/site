@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>开源资源库 | CudaBook</title>
+<meta name="description" content="按主题整理的开源仓库与官方文档入口，覆盖 PyTorch 底层、CUDA 内核、Triton 编译、量化、通信与多后端。">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="resources">
+<div id="app-header"></div>
+
+<main class="page">
+  <div class="wrap">
+    <div class="crumb"><a href="index.html">首页</a><span>/</span><span style="color:var(--txt-2)">资源库</span></div>
+
+    <div class="pg-head">
+      <div class="kicker">OPEN SOURCE · CURATED LINKS</div>
+      <h1 style="margin-top:12px">资源库：按学习主题整理项目与文档</h1>
+      <p class="lead" style="margin-top:14px">精选常用开源仓库与官方文档入口，并标注对应章节。项目地址和维护状态可能变化，访问前请核对官方页面、版本与许可证。</p>
+    </div>
+
+    <div class="toolbar">
+      <input class="inp" id="resQ" placeholder="搜索：FlagGems / CUTLASS / Dispatcher / 昇腾 …" style="max-width:420px">
+      <span class="spacer"></span>
+      <span class="muted mono" style="font-size:12px">点「复制链接」可直接粘到终端</span>
+    </div>
+
+    <div class="chips" id="resCats" style="margin-bottom:18px"></div>
+    <div id="resList"></div>
+
+    <section class="section">
+      <div class="section-head"><div><div class="kicker">CURATION RULE</div><h2 style="margin-top:10px">收录原则：四条，帮助快速判断</h2></div></div>
+      <div class="grid g4">
+        <div class="card reveal"><div class="num">RULE 01</div><h3 style="margin:10px 0 8px">优先官方入口</h3><p>优先链接项目仓库或厂商文档；若地址迁移，请从对应官方组织页确认新入口。</p></div>
+        <div class="card reveal"><div class="num">RULE 02</div><h3 style="margin:10px 0 8px">看清项目内容</h3><p>确认仓库是否包含 kernel、算子实现或工具链，再判断它适不适合作为实践材料。</p></div>
+        <div class="card reveal"><div class="num">RULE 03</div><h3 style="margin:10px 0 8px">对得上章</h3><p>每条都标注对应章节。对不上任何一章的资源，说明这套体系还没覆盖它。</p></div>
+        <div class="card reveal"><div class="num">RULE 04</div><h3 style="margin:10px 0 8px">核对时效与许可</h3><p>使用前查看近期维护状态、版本要求与许可证；旧项目仍可作为历史实现参考。</p></div>
+      </div>
+
+      <div class="notice" style="margin-top:20px">
+        <div>
+          <b>关于 FlagOS / KernelGen</b>
+          <div style="margin-top:6px">请从 <code class="mono">gitee.com/flagopen</code> 与 <code class="mono">docs.flagos.io</code> 核对当前项目入口；地址和文档结构可能变化，本站链接不构成可用性保证。</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="grid g3">
+        <a class="card" href="chapters.html?open=c15"><div class="num">CH 15–19</div><h3 style="margin:10px 0 6px">PyTorch 底层</h3><p>从 dispatcher 到自定义算子注册，配 pytorch / extension-cpp / ao。</p></a>
+        <a class="card" href="chapters.html?open=c07"><div class="num">CH 07</div><h3 style="margin:10px 0 6px">Triton 与编译</h3><p>Triton Puzzles 起步，TileLang 进阶，TVM 补 IR。</p></a>
+        <a class="card" href="chapters.html?open=c21"><div class="num">CH 21</div><h3 style="margin:10px 0 6px">国产后端</h3><p>Ascend/pytorch、torch_musa、FlagGems 三条参考实现。</p></a>
+      </div>
+    </section>
+  </div>
+</main>
+
+<div id="app-footer"></div>
+<script src="assets/data.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

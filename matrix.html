@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>环境与能力矩阵 | CudaBook</title>
+<meta name="description" content="PyTorch × CUDA × Triton 兼容矩阵、国产九家软件栈对照、八算子四级能力自测。">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="matrix">
+<div id="app-header"></div>
+
+<main class="page">
+  <div class="wrap">
+    <div class="crumb"><a href="index.html">首页</a><span>/</span><span style="color:var(--txt-2)">矩阵</span></div>
+
+    <div class="pg-head">
+      <div class="kicker">MATRIX · ENV × CAPABILITY</div>
+      <h1 style="margin-top:12px">两张矩阵：环境能不能跑，你到没到那一级</h1>
+      <p class="lead" style="margin-top:14px">左边管「跑不起来」，右边管「讲不清楚」。前者是版本，后者是能力。</p>
+    </div>
+
+    <!-- ENV -->
+    <section class="section">
+      <div class="section-head">
+        <div><div class="kicker">01 / ENVIRONMENT</div><h2 style="margin-top:10px">框架 × CUDA 兼容矩阵</h2></div>
+        <a class="chip" href="chapters.html?open=c03">第 3 章：底层三件套 →</a>
+      </div>
+      <div class="notice">
+        <div><b>数据状态</b><div style="margin-top:6px">下表为交互与版式演示数据，不是实测结果，也不代表官方支持或不支持声明。CUDA、驱动、操作系统与框架小版本都会改变兼容性；请以对应厂商发布说明及目标环境实测为准。</div></div>
+      </div>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr id="envHead"></tr></thead>
+          <tbody id="envBody"></tbody>
+        </table>
+      </div>
+      <div class="legend">
+        <span><i style="background:var(--ok)"></i>示例：可运行</span>
+        <span><i style="background:var(--warn)"></i>示例：需核验</span>
+        <span><i style="background:var(--bad)"></i>示例：不兼容</span>
+      </div>
+      <p class="muted" style="font-size:12.6px;margin-top:10px">示意状态只用于展示矩阵读法；未列出的组合不代表不支持，所有兼容判断均需核对官方文档并在目标机器验证。</p>
+      <div class="grid g3" style="margin-top:20px">
+        <div class="card"><div class="num">TRAP 01</div><h3 style="margin:10px 0 8px">驱动先于框架</h3><p>升级 CUDA 之前先看驱动最低版本。驱动不够，装得上也起不来。</p></div>
+        <div class="card"><div class="num">TRAP 02</div><h3 style="margin:10px 0 8px">编译缓存污染</h3><p>Triton / torch.compile 的缓存跨版本复用会静默出错，换版本先清缓存目录。</p></div>
+        <div class="card"><div class="num">TRAP 03</div><h3 style="margin:10px 0 8px">国产卡不是「换驱动」</h3><p>换的是整套栈：算子库、通信库、图捕获、自定义算子注册点，四件都要重做。</p></div>
+      </div>
+    </section>
+
+    <!-- VENDOR -->
+    <section class="section">
+      <div class="section-head">
+        <div><div class="kicker">02 / VENDOR STACK</div><h2 style="margin-top:10px">国产九家：同一层上的不同答案</h2></div>
+        <a class="chip" href="chapters.html?open=c20">第 20 章：国产适配总览 →</a>
+      </div>
+      <p class="muted" style="font-size:12.6px;margin:-12px 0 14px">组件名称为代表性示例，不构成产品支持或性能承诺；具体能力、命名与许可请以各厂商当前官方文档为准。</p>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>厂商</th><th>编程语言 / 编译器</th><th>算子库</th><th>通信库</th><th>PyTorch 接入点</th></tr></thead>
+          <tbody>
+            <tr><td><b>昇腾</b></td><td class="mono">Ascend C · CANN</td><td class="mono">ATB / aclnn</td><td class="mono">HCCL</td><td class="mono">torch_npu · NPUGraph</td></tr>
+            <tr><td><b>寒武纪</b></td><td class="mono">NeuWare · BANG</td><td class="mono">CNNL / MagicMind</td><td class="mono">CNCL</td><td class="mono">torch_mlu</td></tr>
+            <tr><td><b>沐曦</b></td><td class="mono">MXMACA</td><td class="mono">MXNN</td><td class="mono">MCCL</td><td class="mono">PyTorch-MXMACA</td></tr>
+            <tr><td><b>摩尔线程</b></td><td class="mono">MUSA</td><td class="mono">muBLAS / muDNN</td><td class="mono">MCCL</td><td class="mono">torch_musa · MATE</td></tr>
+            <tr><td><b>壁仞</b></td><td class="mono">BIRENSUPA · BRCC</td><td class="mono">suBLAS 系</td><td class="mono">—</td><td class="mono">suSanitizer 调试链</td></tr>
+            <tr><td><b>燧原</b></td><td class="mono">TopsCC</td><td class="mono">TopsAten</td><td class="mono">—</td><td class="mono">API 语义对齐 torch aten</td></tr>
+            <tr><td><b>海光</b></td><td class="mono">DTK</td><td class="mono">rocBLAS 系</td><td class="mono">RCCL 系</td><td class="mono">HIP 生态平移</td></tr>
+            <tr><td><b>昆仑芯</b></td><td class="mono">XPU 工具链</td><td class="mono">XPU 算子库</td><td class="mono">—</td><td class="mono">XPU 后端</td></tr>
+            <tr><td><b>天数</b></td><td class="mono">CoreX</td><td class="mono">CoreX 算子库</td><td class="mono">—</td><td class="mono">CoreX 后端</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="muted" style="font-size:12.6px;margin-top:10px">对照的落点是<b style="color:var(--txt-2)">「哪一层可替换、哪一层必须重写」</b>。语言层多数能对齐，算子库与通信库几乎必须重做，PyTorch 接入点决定你要不要改模型代码。</p>
+    </section>
+
+    <!-- SKILL -->
+    <section class="section">
+      <div class="section-head">
+        <div><div class="kicker">03 / CAPABILITY</div><h2 style="margin-top:10px">八算子 × 四级：你在哪一格</h2></div>
+        <span class="muted mono" style="font-size:12px">点击格子自评</span>
+      </div>
+      <div class="grid g2" style="align-items:start">
+        <div class="card">
+          <div style="display:flex;align-items:center;gap:20px;margin-bottom:18px">
+            <div class="ring" id="skillRing" style="--p:0"><b>0%</b></div>
+            <div>
+              <div class="kicker">SELF CHECK</div>
+              <h3 style="margin:8px 0 4px" id="skillLabel">0 / 32 项</h3>
+              <p style="font-size:12.6px;margin:0">四级：跑通 → 优化 → 达标 → 能讲清</p>
+            </div>
+          </div>
+          <div class="skill-legend">
+            <span>算子</span><span>跑通</span><span>优化</span><span>达标</span><span>能讲清</span>
+          </div>
+          <div id="skillBox"></div>
+        </div>
+        <div>
+          <div class="card">
+            <div class="num">WHAT «达标» MEANS</div>
+            <h3 style="margin:10px 0 10px">四级不是熟练度，是四种证据</h3>
+            <ul style="margin:0;padding-left:18px;color:var(--txt-2);font-size:13.4px;display:grid;gap:9px">
+              <li><b style="color:var(--txt)">跑通</b>：结果与参考实现数值一致（含容差口径）。</li>
+              <li><b style="color:var(--txt)">优化</b>：有阶梯数字，能指出瓶颈所在层。</li>
+              <li><b style="color:var(--txt)">达标</b>：达到该卡该 shape 的合理区间，并给出上限推导。</li>
+              <li><b style="color:var(--txt)">能讲清</b>：能解释为什么再往上就上不去了。</li>
+            </ul>
+            <p style="margin-top:12px">只有前三项没有第四项，面试官一追问就会露馅；只有第四项没有前三项，就是只会念 PPT。</p>
+          </div>
+          <div class="card" style="margin-top:16px">
+            <div class="num">NEXT</div>
+            <h3 style="margin:10px 0 8px">格子空着就去补</h3>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <a class="chip" href="kernel.html">算子实验 →</a>
+              <a class="chip" href="bench.html">跑分库 →</a>
+              <a class="chip" href="chapters.html">章门清单 →</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<div id="app-footer"></div>
+<script src="assets/data.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

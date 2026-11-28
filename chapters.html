@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>知识体系 · 24 章 | CudaBook</title>
+<meta name="description" content="从度量语言到国产芯片适配的 24 章体系，节级目录、章门与依赖顺序。">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="chapters">
+<div id="app-header"></div>
+
+<main class="page">
+  <div class="wrap">
+    <div class="crumb"><a href="index.html">首页</a><span>/</span><span style="color:var(--txt-2)">知识体系</span></div>
+
+    <div class="pg-head">
+      <div class="kicker">CURRICULUM · 24 CHAPTERS</div>
+      <h1 style="margin-top:12px">知识体系：按依赖顺序，一章一章过</h1>
+      <p class="lead" style="margin-top:14px">每章都有节级目录和一道「章门」。门不过，不进下一章——这是这套体系与普通教程最大的区别。</p>
+    </div>
+
+    <div class="grid g2" style="margin:26px 0 6px;align-items:center">
+      <div class="card progress-card">
+        <div class="ring" data-ring style="--p:0;flex:0 0 auto"><b>0%</b></div>
+        <div style="flex:1;min-width:240px">
+          <div class="kicker">YOUR PROGRESS</div>
+          <h3 style="margin:8px 0 6px" id="ringLabel">0 / 24 章已完成</h3>
+          <p style="font-size:12.8px">进度保存在本机浏览器。标记「已完成」只代表你过了那道章门，不代表看完。</p>
+        </div>
+      </div>
+      <div class="card">
+        <div class="kicker">HOW TO READ</div>
+        <h3 style="margin:8px 0 8px">三种深度，按需钻取</h3>
+        <p style="font-size:13px">① 点章节标题展开节级目录 → ② 看「章门」判断是否过关 → ③ 直接进算子页看对应实验。三层钻取都不离开本站。</p>
+      </div>
+    </div>
+
+    <div class="section" style="padding-top:34px">
+      <div class="section-head" style="margin-bottom:16px">
+        <div class="chips" id="partChips" role="group" aria-label="按课程板块筛选章节">
+          <button type="button" class="chip on" data-part="all" aria-pressed="true">全部 24 章</button>
+          <button type="button" class="chip" data-part="p1" aria-pressed="false">度量与硬件</button>
+          <button type="button" class="chip" data-part="p2" aria-pressed="false">底层三件套</button>
+          <button type="button" class="chip" data-part="p3" aria-pressed="false">CUDA 与 Triton</button>
+          <button type="button" class="chip" data-part="p4" aria-pressed="false">大模型算子</button>
+          <button type="button" class="chip" data-part="p5" aria-pressed="false">系统层</button>
+          <button type="button" class="chip" data-part="p6" aria-pressed="false">PyTorch 底层</button>
+          <button type="button" class="chip" data-part="p7" aria-pressed="false">国产适配</button>
+          <button type="button" class="chip" data-part="p8" aria-pressed="false">工程化</button>
+        </div>
+        <span class="muted mono" style="font-size:12px">L1 基础 · L2 进阶 · L3 研究</span>
+      </div>
+      <div id="chapterList"></div>
+    </div>
+
+    <div class="section">
+      <div class="grid g3">
+        <a class="card" href="kernel.html"><div class="num">NEXT</div><h3 style="margin:10px 0 6px">算子实验页</h3><p>GEMM / FA / RMSNorm / SwiGLU / MoE 的五条阶梯。</p></a>
+        <a class="card" href="bench.html"><div class="num">NEXT</div><h3 style="margin:10px 0 6px">跑分库</h3><p>按卡型、精度、算子筛选，导出 CSV。</p></a>
+        <a class="card" href="resources.html"><div class="num">NEXT</div><h3 style="margin:10px 0 6px">资源库</h3><p>按主题整理的开源仓库与文档入口。</p></a>
+      </div>
+    </div>
+  </div>
+</main>
+
+<div id="app-footer"></div>
+<script src="assets/data.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

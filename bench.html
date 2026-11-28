@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>跑分库 · 单算子实测 | CudaBook</title>
+<meta name="description" content="按卡型、精度、算子筛选的单算子跑分库，支持排序、搜索与 CSV 导出。">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="bench">
+<div id="app-header"></div>
+
+<main class="page">
+  <div class="wrap">
+    <div class="crumb"><a href="index.html">首页</a><span>/</span><span style="color:var(--txt-2)">跑分库</span></div>
+
+    <div class="pg-head">
+      <div class="kicker">BENCH DB · ONE OPERATOR AT A TIME</div>
+      <h1 style="margin-top:12px">跑分库：同一口径下的单算子实测</h1>
+      <p class="lead" style="margin-top:14px">只记录「卡型 × 精度 × shape × 实现」四维齐全的数据。缺一维的记录不进库——因为缺一维就无法复现。</p>
+    </div>
+
+    <div class="notice" style="margin-top:22px">
+      <div><b>DATA STATUS</b><div style="margin-top:6px">当前是<b style="color:var(--warn)">结构演示数据</b>：筛选、排序、搜索、导出全部可用，数值为占位示例。实测后替换 <code class="mono">assets/data.js</code> 里的 <code class="mono">bench</code> 数组，页面与交互不用改。</div></div>
+    </div>
+
+    <div class="toolbar">
+      <select class="sel" id="fCard"></select>
+      <select class="sel" id="fOp"></select>
+      <select class="sel" id="fDtype"></select>
+      <input class="inp" id="fQ" placeholder="搜索实现 / 卡型 …">
+      <span class="spacer"></span>
+      <span class="muted mono" id="benchCount" style="font-size:12px"></span>
+      <button class="btn btn-ghost" id="csvBtn" style="height:38px;padding:0 14px;font-size:13px">导出 CSV</button>
+    </div>
+
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th data-sort="op" data-label="算子" aria-sort="none"><button type="button">算子</button></th>
+            <th data-sort="card" data-label="卡型" aria-sort="none"><button type="button">卡型</button></th>
+            <th data-sort="dtype" data-label="精度" aria-sort="none"><button type="button">精度</button></th>
+            <th data-sort="shape" data-label="Shape" aria-sort="none"><button type="button">Shape</button></th>
+            <th data-sort="impl" data-label="实现" aria-sort="none"><button type="button">实现</button></th>
+            <th data-sort="ms" data-label="毫秒" aria-sort="none"><button type="button">毫秒</button></th>
+            <th data-sort="pct" data-label="% of peak" aria-sort="none"><button type="button">% of peak</button></th>
+            <th>相对</th>
+          </tr>
+        </thead>
+        <tbody id="benchBody"></tbody>
+      </table>
+    </div>
+
+    <p class="muted mono" style="font-size:11.5px;margin:8px 0 0">窄屏下表格可左右滑动查看全部列</p>
+    <div class="legend">
+      <span><i style="background:var(--acc)"></i>% of peak：同一卡、同一 shape 下的峰值基线为 100%，不设 &gt;100% 的记录</span>
+      <span><i style="background:var(--acc-2)"></i>条形长度按全库最大值归一，用于看相对位置</span>
+    </div>
+
+    <section class="section">
+      <div class="section-head"><div><div class="kicker">FIELD SPEC</div><h2 style="margin-top:10px">入库字段与校验规则</h2></div></div>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>字段</th><th>含义</th><th>必填</th><th>校验</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">op</td><td>算子名</td><td>是</td><td>必须能对应到一个章节</td></tr>
+            <tr><td class="mono">card</td><td>卡型（含显存/互连）</td><td>是</td><td>不可只写品牌</td></tr>
+            <tr><td class="mono">dtype</td><td>计算精度</td><td>是</td><td>累加精度需另注</td></tr>
+            <tr><td class="mono">shape</td><td>完整 shape 或 workload 描述</td><td>是</td><td>缺 shape 不入库</td></tr>
+            <tr><td class="mono">impl</td><td>实现来源</td><td>是</td><td>厂商库 / 自写 / Triton / 编译器生成</td></tr>
+            <tr><td class="mono">ms</td><td>端到端中位耗时</td><td>是</td><td>warmup ≥ 20，事件计时</td></tr>
+            <tr><td class="mono">pct</td><td>% of peak</td><td>是</td><td>必须注明峰值口径</td></tr>
+            <tr><td class="mono">ver</td><td>驱动 / CUDA / 框架版本</td><td>是</td><td>缺版本视为不可复现</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="grid g3">
+        <a class="card" href="kernel.html"><div class="num">WHY</div><h3 style="margin:10px 0 6px">为什么要单算子粒度</h3><p>端到端 tok/s 无法定位瓶颈。只有拆到单算子，才知道 18% 的差距来自哪个 kernel。</p></a>
+        <a class="card" href="chapters.html?open=c01"><div class="num">HOW</div><h3 style="margin:10px 0 6px">测量口径哪里学</h3><p>第 1 章讲 roofline、warmup、方差与 shape 扫描。</p></a>
+        <a class="card" href="matrix.html"><div class="num">WHERE</div><h3 style="margin:10px 0 6px">环境矩阵</h3><p>先确认版本组合能不能跑，再谈性能。</p></a>
+      </div>
+    </section>
+  </div>
+</main>
+
+<div id="app-footer"></div>
+<script src="assets/data.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CudaBook · 算子算法与大模型系统性能</title>
+<meta name="description" content="以算子为轴的大模型系统性能体系：24 章、六层栈、可复现的 % of peak 数字。">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="home">
+<div id="app-header"></div>
+
+<main class="page">
+  <!-- HERO -->
+  <section class="hero">
+    <div class="wrap hero-in">
+      <div class="badge-row reveal">
+        <span class="badge acc mono">v2.0 · 2026-11</span>
+        <span class="badge">24 章体系</span>
+        <span class="badge">六层栈</span>
+        <span class="badge"><span data-count-resource>39</span> 条资源入口</span>
+      </div>
+      <h1 class="reveal">把每一个算子，<br>跑成一条<span class="grad">可复现的曲线</span>。</h1>
+      <p class="lead reveal">不是为了讲清楚 CUDA 语法，而是为了回答一个问题：<b style="color:var(--txt)">这个算子在这张卡上，到底能到峰值的百分之几，卡在哪一级。</b>从度量语言到国产芯片适配，24 章按「度量 → 内核 → 算子 → 系统 → 框架 → 多后端」装配。</p>
+      <div class="btn-row reveal">
+        <a class="btn btn-primary" href="chapters.html">进入 24 章体系 <span>→</span></a>
+        <a class="btn btn-ghost" href="kernel.html">看算子实验</a>
+        <a class="btn btn-ghost" href="bench.html">跑分库</a>
+      </div>
+
+      <div class="hero-stats">
+        <div class="stat reveal"><b data-count="24">24</b><span>章 · 节级目录</span></div>
+        <div class="stat reveal"><b data-count="6">6</b><span>层软件栈 · 国际↔国产双列</span></div>
+        <div class="stat reveal"><b data-count="5">5</b><span>可交互算子阶梯</span></div>
+        <div class="stat reveal"><b data-count="39" data-count-resource>39</b><span>开源资源与官方文档入口</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- STACK -->
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head">
+        <div>
+          <div class="kicker">SOFTWARE STACK</div>
+          <h2 style="margin-top:10px">一个算子要穿过六层，才落到硬件上</h2>
+        </div>
+        <a class="chip" href="chapters.html">看全部章节 →</a>
+      </div>
+      <div class="stack" id="layerMap"></div>
+      <p class="muted" style="font-size:12.8px;margin-top:14px">点任意一层，直接跳到对应章节。国产适配不是单独一章，而是每一层都有一列对照。</p>
+    </div>
+  </section>
+
+  <!-- PARTS -->
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head">
+        <div>
+          <div class="kicker">CURRICULUM</div>
+          <h2 style="margin-top:10px">八个板块，按依赖顺序装配</h2>
+        </div>
+        <span class="muted mono" style="font-size:12px">1 → 24 · 顺序不可跳</span>
+      </div>
+      <div class="grid g4" id="partGrid"></div>
+    </div>
+  </section>
+
+  <!-- PATHS -->
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head"><div><div class="kicker">PATHS</div><h2 style="margin-top:10px">三条入口，按你的目的选</h2></div></div>
+      <div class="grid g3">
+        <div class="card reveal">
+          <div class="num">PATH 01 · 6–8 周</div>
+          <h3 style="margin:10px 0 8px">工程师路径</h3>
+          <p>要能上手改算子。跳过编译层细节，直奔 GEMM 阶梯、FA2、Dispatcher 与国产插件。</p>
+          <div style="margin-top:14px;display:flex;flex-wrap:wrap;gap:6px">
+            <a class="tag" href="chapters.html?open=c06">6 CUDA</a><a class="tag" href="chapters.html?open=c09">9 Attention</a><a class="tag" href="chapters.html?open=c16">16 Dispatcher</a><a class="tag" href="chapters.html?open=c22">22 适配</a>
+          </div>
+        </div>
+        <div class="card reveal">
+          <div class="num">PATH 02 · 8–10 周</div>
+          <h3 style="margin:10px 0 8px">研究者路径</h3>
+          <p>关心机制与前沿。先补编译器/IR 与自动生成，再看量化误差谱与 MoE 通信重叠。</p>
+          <div style="margin-top:14px;display:flex;flex-wrap:wrap;gap:6px">
+            <a class="tag" href="chapters.html?open=c04">4 编译器</a><a class="tag" href="chapters.html?open=c08">8 DSL</a><a class="tag" href="chapters.html?open=c11">11 量化</a><a class="tag" href="chapters.html?open=c23">23 自动生成</a>
+          </div>
+        </div>
+        <div class="card reveal">
+          <div class="num">PATH 03 · 2 周</div>
+          <h3 style="margin:10px 0 8px">速通验证路径</h3>
+          <p>只想要第一张能跑的数字表：roofline → 占用率 → GEMM 阶梯 → fused softmax → FA2 → FP8。</p>
+          <div style="margin-top:14px;display:flex;flex-wrap:wrap;gap:6px">
+            <span class="tag">7 个节点</span><span class="tag">一次卡·时 &lt; $60</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- KERNELS -->
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head">
+        <div><div class="kicker">KERNEL LAB</div><h2 style="margin-top:10px">五个算子，一条条阶梯</h2></div>
+        <a class="chip" href="kernel.html">进入实验页 →</a>
+      </div>
+      <div class="grid g2" style="align-items:start">
+        <div class="card reveal">
+          <div class="num">READ THE LADDER</div>
+          <h3 style="margin:10px 0 10px">数字不是排名，是瓶颈定位</h3>
+          <p>每一级阶梯都给一个百分比，并解释这一级省掉了什么：重复访存、L2 流量、发射空转、还是格式转换。增量突然变小的那一级，就是卡住的物理位置。</p>
+          <div class="codebox" style="margin-top:16px">
+            <header><span>GEMM · RTX 4090 · FP16</span><span class="mono">% of peak</span></header>
+            <pre>naive            12.1%
++ tiling         31.4%
++ smem           48.7%
++ 双缓冲          62.3%
++ 向量化          71.4%  ← 该卡实际可达
++ cluster        78.2%</pre>
+          </div>
+        </div>
+        <div class="card reveal">
+          <div class="num">WHAT IT PROVES</div>
+          <h3 style="margin:10px 0 10px">每个页面都带「可验证」的东西</h3>
+          <p style="margin-bottom:12px">语义定义、roofline 上限、朴素实现、阶梯数字、踩坑清单、复现命令，六段固定结构。任何一页都可以被陌生人按命令跑一遍。</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <a class="chip" href="kernel.html#gemm">GEMM</a>
+            <a class="chip" href="kernel.html#fa">FlashAttention</a>
+            <a class="chip" href="kernel.html#norm">RMSNorm</a>
+            <a class="chip" href="kernel.html#swiglu">SwiGLU</a>
+            <a class="chip" href="kernel.html#moe">MoE dispatch</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- FEATURED -->
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head"><div><div class="kicker">SIX CHAPTERS TO START</div><h2 style="margin-top:10px">如果只做六章，做这六章</h2></div></div>
+      <div class="grid g3" id="featCh"></div>
+    </div>
+  </section>
+
+  <!-- BENCH NOTICE -->
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head">
+        <div><div class="kicker">BENCH DB</div><h2 style="margin-top:10px">跑分库：字段先定义好，数字自己填</h2></div>
+        <a class="chip" href="bench.html">打开跑分库 →</a>
+      </div>
+      <div class="notice reveal">
+        <div>
+          <b>DATA STATUS</b>
+          <div style="margin-top:6px">当前为<b style="color:var(--warn)">结构演示数据</b>：字段、单位、排序与导出流程已完整实现，数值为占位示例。实测后替换 <code class="mono">assets/data.js</code> 中的 <code class="mono">bench</code> 数组即可，页面无需改动。</div>
+        </div>
+      </div>
+      <div class="grid g3" style="margin-top:18px">
+        <div class="card reveal"><div class="num">FIELDS</div><h3 style="margin:10px 0 8px">九个字段</h3><p>算子 · 卡型 · 精度 · shape · 实现 · 毫秒 · % of peak · 版本 · 备注。</p></div>
+        <div class="card reveal"><div class="num">FILTER</div><h3 style="margin:10px 0 8px">三重筛选</h3><p>卡型 / 精度 / 算子独立筛选，任意列可排序，支持关键字搜索与 CSV 导出。</p></div>
+        <div class="card reveal"><div class="num">RULE</div><h3 style="margin:10px 0 8px">一条铁律</h3><p>不可跨卡比较百分比。换卡、换形状、换版本，都必须重测。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- RESOURCES -->
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head">
+        <div><div class="kicker">OPEN SOURCE</div><h2 id="resourceHeading" style="margin-top:10px">39 条精选资源入口</h2></div>
+        <a class="chip" href="resources.html">全部资源 →</a>
+      </div>
+      <div class="grid g2" id="resTeaser"></div>
+    </div>
+  </section>
+
+  <!-- CTA -->
+  <section class="section">
+    <div class="wrap">
+      <div class="card reveal" style="padding:38px;background:linear-gradient(135deg,rgba(62,224,192,.08),rgba(123,92,255,.08));border-color:rgba(62,224,192,.28)">
+        <div class="kicker">START HERE</div>
+        <h2 style="margin:12px 0 10px">从第 1 章开始，或者先看一张表</h2>
+        <p class="lead" style="margin:0 0 22px">体系的价值不在目录有多长，而在你能不能在某一天拿出「一个算子的完整阶梯 + 一张误差谱 + 一份可复现命令」。</p>
+        <div class="btn-row">
+          <a class="btn btn-primary" href="chapters.html">打开知识体系 →</a>
+          <a class="btn btn-ghost" href="matrix.html">看环境与能力矩阵</a>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="app-footer"></div>
+<script src="assets/data.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
