@@ -124,26 +124,33 @@
     host.innerHTML = `
       <footer class="ftr">
         <div class="ftr-in">
-          <div>
-            <div class="brand" style="margin-bottom:10px"><img class="brand-icon" src="assets/brand-mark.svg" alt=""><span class="brand-wordmark">CUDA<span class="grad">Book</span></span></div>
-            <p style="margin:0;max-width:30ch">算子算法与大模型系统性能 · 24 章体系 · 演示数据明确标注，实测数据记录口径。</p>
+          <div class="ftr-brand">
+            <div class="brand"><img class="brand-icon" src="assets/brand-mark.svg" alt=""><span class="brand-wordmark">CUDA<span class="grad">Book</span></span></div>
+            <p>面向 GPU 算子优化、异构计算与大模型系统性能，提供 24 章课程、工程案例和可复现实验；示例数据与设备实测明确区分。</p>
           </div>
-          <div>
+          <div class="ftr-column">
             <h4>课程与实验</h4>
-            <a href="chapters.html#chapter-catalog">24 章课程目录</a><a href="kernel.html">算子优化实验</a><a href="chapters.html?open=c16&amp;section=16.2#section-16-2">DispatchKey · 第 16.2 节</a>
+            <div class="ftr-links">
+              <a href="chapters.html#chapter-catalog">24 章课程目录</a><a href="kernel.html">算子优化实验</a><a href="chapters.html?open=c16&amp;section=16.2#section-16-2">DispatchKey · 第 16.2 节</a>
+            </div>
           </div>
-          <div>
+          <div class="ftr-column">
             <h4>工具与资源</h4>
-            <a href="matrix.html">环境兼容矩阵</a><a href="bench.html">性能基准库</a><a href="resources.html#resList">开源项目与文档</a>
+            <div class="ftr-links">
+              <a href="matrix.html">环境兼容矩阵</a><a href="bench.html">性能基准库</a><a href="resources.html#resList">开源项目与文档</a>
+            </div>
           </div>
-          <div>
-            <h4>关于与联系</h4>
-            <p>聚焦 GPU 算子、异构计算与大模型系统性能，提供原理讲解、工程案例和可复现实验。</p>
-            <p style="margin-top:10px">内容勘误、改进建议与功能反馈，欢迎通过 GitHub Issues 提交。</p>
-            <a class="ftr-issue" href="https://github.com/cudabook/site/issues/new" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub Issues 新建问题反馈">
-              提交问题反馈 <span aria-hidden="true">↗</span>
-            </a>
-            <p class="ftr-email">邮件联系：<a class="ftr-contact" href="mailto:ascend@cudabook.com">ascend@cudabook.com</a></p>
+          <div class="ftr-column">
+            <h4>关于 CUDABook</h4>
+            <div class="ftr-about">
+              <p>GPU 算子与大模型系统性能的学习与实践。</p>
+              <div class="ftr-contact-row">
+                <a class="ftr-issue" href="https://github.com/cudabook/site/issues/new" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub Issues 提交内容勘误、建议与功能反馈">
+                  GitHub 反馈 <span aria-hidden="true">↗</span>
+                </a>
+                <a class="ftr-contact ftr-email" href="mailto:ascend@cudabook.com" aria-label="邮件联系：ascend@cudabook.com">ascend@cudabook.com</a>
+              </div>
+            </div>
           </div>
         </div>
         <div class="ftr-btm">
