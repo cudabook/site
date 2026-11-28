@@ -83,7 +83,7 @@
       <a class="skip-link" href="#main-content">跳到主要内容</a>
       <header class="hdr">
         <div class="hdr-in">
-          <a class="brand" href="index.html"><span class="mark">CB</span><span>CUDA<span class="grad">Book</span></span></a>
+          <a class="brand" href="index.html" aria-label="CUDABook 首页"><img class="brand-icon" src="assets/brand-mark.svg" alt=""><span class="brand-wordmark">CUDA<span class="grad">Book</span></span></a>
           <nav class="nav" aria-label="主导航">${NAV.map(([u, l, k]) => `<a href="${u}" class="${PAGE === k ? 'on' : ''}"${PAGE === k ? ' aria-current="page"' : ''}>${l}</a>`).join('')}</nav>
           <div class="hdr-right">
             <button class="search-trig" id="searchTrig" type="button" aria-label="搜索章节、算子与资源" aria-haspopup="dialog">
@@ -125,7 +125,7 @@
       <footer class="ftr">
         <div class="ftr-in">
           <div>
-            <div class="brand" style="margin-bottom:10px"><span class="mark">CB</span><span>CUDA<span class="grad">Book</span></span></div>
+            <div class="brand" style="margin-bottom:10px"><img class="brand-icon" src="assets/brand-mark.svg" alt=""><span class="brand-wordmark">CUDA<span class="grad">Book</span></span></div>
             <p style="margin:0;max-width:30ch">算子算法与大模型系统性能 · 24 章体系 · 演示数据明确标注，实测数据记录口径。</p>
           </div>
           <div>

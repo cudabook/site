@@ -1,11 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">CUDABook</title>
   <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+    <linearGradient id="active" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#3ee0c0"/>
+      <stop offset="1" stop-color="#7b5cff"/>
+    </linearGradient>
+    <linearGradient id="flow" x1="0" y1="0" x2="1" y2="0">
       <stop stop-color="#3ee0c0"/>
       <stop offset="1" stop-color="#7b5cff"/>
     </linearGradient>
   </defs>
   <rect width="64" height="64" rx="18" fill="#0e1219"/>
-  <path d="M37 13a19 19 0 1 0 0 38h9V40h-9a8 8 0 1 1 0-16h9V13z" fill="url(#g)"/>
-  <path d="M41 25h8a7 7 0 0 1 0 14h-8" fill="none" stroke="#e9edf6" stroke-linecap="round" stroke-width="5"/>
+  <rect x="8" y="9" width="11" height="11" rx="3" fill="#3ee0c0"/>
+  <rect x="22" y="9" width="11" height="11" rx="3" fill="#38bdf8"/>
+  <rect x="36" y="9" width="11" height="11" rx="3" fill="#7b5cff"/>
+  <rect x="8" y="23" width="11" height="11" rx="3" fill="#3ee0c0"/>
+  <rect x="22" y="23" width="11" height="11" rx="3" fill="url(#active)"/>
+  <path d="M34.5 28.5h11.8" fill="none" stroke="url(#flow)" stroke-linecap="round" stroke-width="3"/>
+  <circle cx="50" cy="28.5" r="3.5" fill="#e9edf6"/>
+  <rect x="8" y="37" width="11" height="11" rx="3" fill="#3ee0c0"/>
+  <rect x="22" y="37" width="11" height="11" rx="3" fill="#38bdf8"/>
+  <rect x="36" y="37" width="11" height="11" rx="3" fill="#7b5cff"/>
 </svg>

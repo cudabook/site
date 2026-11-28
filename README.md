@@ -30,6 +30,10 @@
 - 资源：分类筛选（含分类数量）、搜索与结果计数、清空搜索、复制外链
 - 响应式：桌面、平板与窄屏手机布局；导航与宽表格支持触控横向滚动，支持安全区、键盘焦点与 `prefers-reduced-motion`
 
+## 品牌图形与图标
+
+品牌符号以计算瓦片和向右传递的数据流构成抽象 C 形，延续青绿 `#3ee0c0`、蓝 `#38bdf8` 与靛紫 `#7b5cff` 的配色。`assets/brand-mark.svg` 为透明底独立标志；`assets/brand-horizontal-dark.svg` 与 `assets/brand-horizontal-light.svg` 分别用于深、浅背景，均提供 PNG 导出；站点页眉和页脚由 HTML 字标与独立标志组合，以适配主题和响应式尺寸。`assets/favicon.svg` 是浏览器矢量图标，配套 PNG/ICO、Safari 固定标签图标、Apple Touch Icon 与 Android/PWA 图标按平台尺寸导出；`assets/brand-app-icon.svg`、`assets/brand-social.svg` 是应用图标和 1200×630 分享图的矢量源文件。
+
 ## 搜索引擎与 AI 可发现性
 
 - 页面分别提供 canonical、Open Graph、页面级 JSON-LD 和面包屑结构化数据；描述应准确反映页面内容，不使用关键词堆砌。
