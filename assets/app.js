@@ -129,17 +129,17 @@
             <p style="margin:0;max-width:30ch">算子算法与大模型系统性能 · 24 章体系 · 演示数据明确标注，实测数据记录口径。</p>
           </div>
           <div>
-            <h4>体系</h4>
-            <a href="chapters.html#chapter-catalog">24 章目录</a><a href="kernel.html">算子实验</a><a href="matrix.html">环境矩阵</a>
+            <h4>课程与实验</h4>
+            <a href="chapters.html#chapter-catalog">24 章课程目录</a><a href="kernel.html">算子优化实验</a><a href="chapters.html?open=c16&amp;section=16.2#section-16-2">DispatchKey · 第 16.2 节</a>
           </div>
           <div>
-            <h4>数据</h4>
-            <a href="bench.html">跑分库</a><a href="resources.html#resList">开源资源</a><a href="chapters.html?open=c16&amp;section=16.2#section-16-2">底层入口 · 16.2</a>
+            <h4>工具与资源</h4>
+            <a href="matrix.html">环境兼容矩阵</a><a href="bench.html">性能基准库</a><a href="resources.html#resList">开源项目与文档</a>
           </div>
           <div>
-            <h4>联系与说明</h4>
-            <p style="margin:0;font-size:12.5px">围绕 GPU 算子、异构计算与大模型系统，整理原理、实现路径、实验方法与可复现代码。</p>
-            <p style="margin:10px 0 0;font-size:12.5px">开源协作与内容反馈：<a class="ftr-contact" href="mailto:ascend@cudabook.com">ascend@cudabook.com</a></p>
+            <h4>关于与联系</h4>
+            <p>聚焦 GPU 算子、异构计算与大模型系统性能，提供原理讲解、工程案例和可复现实验。</p>
+            <p style="margin-top:10px">开源协作与内容反馈：<a class="ftr-contact" href="mailto:ascend@cudabook.com">ascend@cudabook.com</a></p>
           </div>
         </div>
         <div class="ftr-btm">
