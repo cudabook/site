@@ -22,8 +22,9 @@
 
     <div class="toolbar">
       <input class="inp" id="resQ" placeholder="搜索：FlagGems / CUTLASS / Dispatcher / 昇腾 …" style="max-width:420px">
+      <button type="button" class="chip" id="resClear" hidden>清空搜索</button>
       <span class="spacer"></span>
-      <span class="muted mono" style="font-size:12px">点「复制链接」可直接粘到终端</span>
+      <span class="res-result-count muted mono" id="resCount" role="status" aria-live="polite"></span>
     </div>
 
     <div class="chips" id="resCats" style="margin-bottom:18px"></div>

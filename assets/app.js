@@ -568,8 +568,14 @@
     const wrap = $('#resList'); if (!wrap) return;
     const cats = [...new Set(D.resources.map(r => r.cat))];
     const chips = $('#resCats');
+    const count = $('#resCount');
+    const clear = $('#resClear');
+    const inp = $('#resQ');
     chips.innerHTML = `<button type="button" class="chip on" data-c="all" aria-pressed="true">全部 ${D.resources.length}</button>` +
-      cats.map(c => `<button type="button" class="chip" data-c="${esc(c)}" aria-pressed="false">${esc(c)}</button>`).join('');
+      cats.map(c => {
+        const categoryCount = D.resources.filter(r => r.cat === c).length;
+        return `<button type="button" class="chip" data-c="${esc(c)}" aria-pressed="false">${esc(c)} ${categoryCount}</button>`;
+      }).join('');
     let cat = 'all', q = '';
     const paint = () => {
       const rows = D.resources.filter(r => (cat === 'all' || r.cat === cat) && (!q || (r.name + r.desc + r.cat).toLowerCase().includes(q)));
@@ -580,11 +586,13 @@
             <div class="d">${esc(r.desc)}</div>
             <div class="u">${esc(r.url)}</div>
           </div>
-          <div style="display:flex;flex-direction:column;gap:6px;justify-content:center">
+          <div class="res-actions">
             <a class="chip" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">打开 ↗</a>
             <button type="button" class="chip" data-copy="${esc(r.url)}">复制链接</button>
           </div>
         </div>`).join('') || `<div style="padding:30px;color:var(--mut)">没有匹配资源</div>`;
+      if (count) count.textContent = `显示 ${rows.length} / ${D.resources.length} 条`;
+      if (clear) clear.hidden = !q;
       bindCopy(wrap);
     };
     chips.addEventListener('click', e => {
@@ -592,7 +600,13 @@
       $$('.chip[data-c]', chips).forEach(x => { x.classList.remove('on'); x.setAttribute('aria-pressed', 'false'); });
       b.classList.add('on'); b.setAttribute('aria-pressed', 'true'); cat = b.dataset.c; paint();
     });
-    const inp = $('#resQ'); if (inp) inp.addEventListener('input', () => { q = inp.value.trim().toLowerCase(); paint(); });
+    if (inp) inp.addEventListener('input', () => { q = inp.value.trim().toLowerCase(); paint(); });
+    if (clear) clear.addEventListener('click', () => {
+      if (inp) inp.value = '';
+      q = '';
+      paint();
+      inp?.focus();
+    });
     paint();
   }
 
