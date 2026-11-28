@@ -1,6 +1,6 @@
-# CudaBook
+# CUDABook
 
-> CudaBook is a Chinese-language learning and reference site about GPU kernel engineering, large-model system performance, PyTorch internals, and accelerator backends.
+> CUDABook is a Chinese-language learning and reference site about GPU kernel engineering, large-model system performance, PyTorch internals, and accelerator backends.
 
 Use the following pages as the canonical overview of the site's topics:
 

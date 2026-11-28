@@ -1,4 +1,4 @@
-/* ================= CudaBook App ================= */
+/* ================= CUDABook App ================= */
 (function () {
   const D = window.DB;
   const NS = 'cb';
@@ -83,7 +83,7 @@
       <a class="skip-link" href="#main-content">跳到主要内容</a>
       <header class="hdr">
         <div class="hdr-in">
-          <a class="brand" href="index.html"><span class="mark">CB</span><span>Cuda<span class="grad">Book</span></span></a>
+          <a class="brand" href="index.html"><span class="mark">CB</span><span>CUDA<span class="grad">Book</span></span></a>
           <nav class="nav" aria-label="主导航">${NAV.map(([u, l, k]) => `<a href="${u}" class="${PAGE === k ? 'on' : ''}"${PAGE === k ? ' aria-current="page"' : ''}>${l}</a>`).join('')}</nav>
           <div class="hdr-right">
             <button class="search-trig" id="searchTrig" type="button" aria-label="搜索章节、算子与资源" aria-haspopup="dialog">
@@ -107,7 +107,7 @@
       toast('请先部署站点，再分享公开网址');
       return;
     }
-    const shareData = { title: document.title, text: 'CudaBook · 算子算法与大模型系统性能', url: location.href };
+    const shareData = { title: document.title, text: 'CUDABook · 算子算法与大模型系统性能', url: location.href };
     try {
       if (navigator.share) await navigator.share(shareData);
       else await copyText(location.href);
@@ -125,7 +125,7 @@
       <footer class="ftr">
         <div class="ftr-in">
           <div>
-            <div class="brand" style="margin-bottom:10px"><span class="mark">CB</span><span>Cuda<span class="grad">Book</span></span></div>
+            <div class="brand" style="margin-bottom:10px"><span class="mark">CB</span><span>CUDA<span class="grad">Book</span></span></div>
             <p style="margin:0;max-width:30ch">算子算法与大模型系统性能 · 24 章体系 · 演示数据明确标注，实测数据记录口径。</p>
           </div>
           <div>
@@ -143,7 +143,7 @@
           </div>
         </div>
         <div class="ftr-btm">
-          <span>© 2026 CudaBook · 开源 GPU 技术知识库</span>
+          <span>© 2026 CUDABook · 开源 GPU 技术知识库</span>
           <span class="mono">built for reproducible numbers</span>
         </div>
       </footer>`;

@@ -19,7 +19,7 @@ constexpr int kSamples = 7;
 constexpr float kAbsTolerance = 1.0e-5f;
 constexpr float kRelTolerance = 1.0e-5f;
 
-void checkCuda(cudaError_t status, const char* expression, int line) {
+void checkCUDA(cudaError_t status, const char* expression, int line) {
     if (status != cudaSuccess) {
         throw std::runtime_error(
             std::string(expression) + " at line " + std::to_string(line) +
@@ -27,7 +27,7 @@ void checkCuda(cudaError_t status, const char* expression, int line) {
     }
 }
 
-#define CUDA_CHECK(expression) checkCuda((expression), #expression, __LINE__)
+#define CUDA_CHECK(expression) checkCUDA((expression), #expression, __LINE__)
 
 __global__ void gemmNaive(
     const float* __restrict__ a,
