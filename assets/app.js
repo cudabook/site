@@ -31,6 +31,15 @@
   const $ = (s, r) => (r || document).querySelector(s);
   const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
   const esc = (s) => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const sectionAnchorId = sectionId => `section-${String(sectionId).replace(/\./g, '-')}`;
+  function chapterHref(chapterId, sectionId) {
+    const chapter = D.chapters.find(item => item.id === chapterId);
+    if (!chapter) return 'chapters.html#chapter-catalog';
+    const section = chapter.sections.find(item => item.n === sectionId);
+    const params = new URLSearchParams({ open: chapter.id });
+    if (section) params.set('section', section.n);
+    return `chapters.html?${params.toString()}#${section ? sectionAnchorId(section.n) : chapter.id}`;
+  }
 
   const NAV = [
     ['index.html', '首页', 'home'],
@@ -121,16 +130,16 @@
           </div>
           <div>
             <h4>体系</h4>
-            <a href="chapters.html">24 章目录</a><a href="kernel.html">算子实验</a><a href="matrix.html">环境矩阵</a>
+            <a href="chapters.html#chapter-catalog">24 章目录</a><a href="kernel.html">算子实验</a><a href="matrix.html">环境矩阵</a>
           </div>
           <div>
             <h4>数据</h4>
-            <a href="bench.html">跑分库</a><a href="resources.html">开源资源</a><a href="chapters.html?open=c16">底层入口</a>
+            <a href="bench.html">跑分库</a><a href="resources.html#resList">开源资源</a><a href="chapters.html?open=c16&amp;section=16.2#section-16-2">底层入口 · 16.2</a>
           </div>
           <div>
             <h4>联系与说明</h4>
-            <p style="margin:0;font-size:12.5px">独立技术笔记站，与 NVIDIA 无隶属或授权关系。CUDA 为 NVIDIA 商标，本站仅指其技术后端。</p>
-            <p style="margin:10px 0 0;font-size:12.5px">开源协作与内容反馈：<a class="ftr-contact" href="mailto:ascend@gudabook.com">ascend@gudabook.com</a></p>
+            <p style="margin:0;font-size:12.5px">围绕 GPU 算子、异构计算与大模型系统，整理原理、实现路径、实验方法与可复现代码。</p>
+            <p style="margin:10px 0 0;font-size:12.5px">开源协作与内容反馈：<a class="ftr-contact" href="mailto:ascend@cudabook.com">ascend@cudabook.com</a></p>
           </div>
         </div>
         <div class="ftr-btm">
@@ -147,8 +156,8 @@
         id: 'chapter:' + c.id,
         type: `第 ${c.n} 章`,
         title: c.title,
-        desc: c.gate,
-        href: `chapters.html?open=${encodeURIComponent(c.id)}`
+        desc: `${c.sections[0]?.n || ''} · ${c.sections[0]?.t || c.gate}`,
+        href: chapterHref(c.id, c.sections[0]?.n)
       })),
       ...D.kernels.map(k => ({
         id: 'kernel:' + k.id,
@@ -368,7 +377,22 @@
   }
   function index() {
     const out = [];
-    D.chapters.forEach(c => out.push({ k: '第 ' + c.n + ' 章', t: c.title, d: c.tags.join(' · ') + ' · ' + c.level, href: 'chapters.html?open=' + c.id, s: c.title + c.tags.join('') + c.sections.map(x => x.t).join('') }));
+    D.chapters.forEach(c => {
+      out.push({
+        k: `第 ${c.n} 章`,
+        t: c.title,
+        d: `${c.tags.join(' · ')} · ${c.level}`,
+        href: chapterHref(c.id),
+        s: c.title + c.tags.join('')
+      });
+      c.sections.forEach(section => out.push({
+        k: `第 ${c.n} 章 · 第 ${section.n} 节`,
+        t: section.t,
+        d: c.title,
+        href: chapterHref(c.id, section.n),
+        s: `${section.n} ${section.t} ${c.title}`
+      }));
+    });
     D.kernels.forEach(k => out.push({ k: '算子', t: k.name, d: k.sub, href: 'kernel.html#' + k.id, s: k.name + k.sub }));
     D.resources.forEach(r => out.push({ k: '资源', t: r.name, d: r.desc, href: r.url, s: r.name + r.desc + r.cat, ext: 1 }));
     return out;
@@ -709,6 +733,35 @@
   }
   function renderChapters() {
     const wrap = $('#chapterList'); if (!wrap) return;
+    const locationLabel = $('#chapterLocation');
+    const setChapterLocation = (chapter, section, warning = false) => {
+      if (!locationLabel) return;
+      if (!chapter) {
+        locationLabel.textContent = '当前位置：请选择章节；展开后可按编号查看小节，分享链接也会保留具体定位。';
+        delete locationLabel.dataset.chapter;
+        delete locationLabel.dataset.section;
+        return;
+      }
+      const sectionLabel = section ? ` · 第 ${section.n} 节：${section.t}` : '';
+      locationLabel.textContent = `${warning ? '链接中的小节编号未找到。' : '当前位置：'}第 ${chapter.n} 章：${chapter.title}${sectionLabel}`;
+      locationLabel.dataset.chapter = chapter.id;
+      if (section) locationLabel.dataset.section = section.n;
+      else delete locationLabel.dataset.section;
+    };
+    const syncChapterUrl = (chapter, section) => {
+      const url = new URL(location.href);
+      if (chapter) {
+        url.searchParams.set('open', chapter.id);
+        if (section) url.searchParams.set('section', section.n);
+        else url.searchParams.delete('section');
+        url.hash = section ? sectionAnchorId(section.n) : chapter.id;
+      } else {
+        url.searchParams.delete('open');
+        url.searchParams.delete('section');
+        if (/^#(?:c\d+|section-\d+-\d+)$/.test(url.hash)) url.hash = 'chapter-catalog';
+      }
+      history.replaceState(history.state, '', url);
+    };
     let filterPart = 'all';
     const build = (preserveOpen = false) => {
       const openIds = new Set(preserveOpen ? $$('.chapter.open', wrap).map(ch => ch.dataset.id) : []);
@@ -729,6 +782,10 @@
           </button>
           <div class="ch-body" id="${c.id}-panel" aria-hidden="true" inert>
             <div class="ch-inner">
+              <nav class="chapter-section-nav" aria-label="第 ${c.n} 章小节目录">
+                <b>本章小节</b>
+                <div>${c.sections.map(section => `<a data-section="${esc(section.n)}" href="${esc(chapterHref(c.id, section.n))}">${esc(section.n)} · ${esc(section.t)}</a>`).join('')}</div>
+              </nav>
               ${(() => {
                 const guide = window.CHAPTER_GUIDES[c.id];
                 const bridge = window.CHAPTER_BRIDGES[c.id];
@@ -780,7 +837,7 @@
                 if (!depth) throw new Error(`Missing technical deep dive for section ${s.n}`);
                 const example = window.LESSON_EXAMPLES[s.n];
                 if (!example) throw new Error(`Missing worked example for section ${s.n}`);
-                return `<details class="lesson" data-section="${esc(s.n)}">
+                return `<details class="lesson" id="${sectionAnchorId(s.n)}" data-section="${esc(s.n)}" data-chapter-label="第 ${c.n} 章 · ${esc(c.title)}">
                   <summary><span class="sn">${s.n}</span><span class="lesson-title">${esc(s.t)}</span><span class="lesson-cue">推导与实践</span></summary>
                   <div class="lesson-body">
                     <p>${esc(lesson.body)}</p>
@@ -826,14 +883,55 @@
           body.setAttribute('aria-hidden', String(!open));
           body.toggleAttribute('inert', !open);
           head.setAttribute('aria-expanded', String(open));
-          if (open) loadChapterTextbook(ch.dataset.id, ch);
+          if (open) {
+            const chapter = D.chapters.find(item => item.id === ch.dataset.id);
+            setChapterLocation(chapter, null);
+            syncChapterUrl(chapter, null);
+            loadChapterTextbook(ch.dataset.id, ch);
+          } else if (locationLabel?.dataset.chapter === ch.dataset.id) {
+            setChapterLocation(null, null);
+            syncChapterUrl(null, null);
+          }
         });
       });
+      $$('.chapter-section-nav a', wrap).forEach(link => link.addEventListener('click', event => {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        const chapterElement = link.closest('.chapter');
+        const lesson = chapterElement && $(`#${sectionAnchorId(link.dataset.section)}`, chapterElement);
+        if (!chapterElement || !lesson) return;
+        event.preventDefault();
+        lesson.open = true;
+        const chapter = D.chapters.find(item => item.id === chapterElement.dataset.id);
+        const section = chapter?.sections.find(item => item.n === lesson.dataset.section);
+        if (chapter && section) {
+          setChapterLocation(chapter, section);
+          syncChapterUrl(chapter, section);
+        }
+        requestAnimationFrame(() => {
+          const summary = $('summary', lesson);
+          summary.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+          summary.focus({ preventScroll: true });
+        });
+      }));
       $$('details', wrap).forEach(detail => detail.addEventListener('toggle', () => {
         const chapter = detail.closest('.chapter.open');
         if (chapter) {
           const body = $('.ch-body', chapter);
           body.style.maxHeight = body.scrollHeight + 40 + 'px';
+          if (detail.matches('.lesson') && detail.open) {
+            const chapterData = D.chapters.find(item => item.id === chapter.dataset.id);
+            const section = chapterData?.sections.find(item => item.n === detail.dataset.section);
+            if (section) {
+              setChapterLocation(chapterData, section);
+              syncChapterUrl(chapterData, section);
+            }
+          } else if (detail.matches('.lesson') && !detail.open &&
+              locationLabel?.dataset.chapter === chapter.dataset.id &&
+              locationLabel?.dataset.section === detail.dataset.section) {
+            const chapterData = D.chapters.find(item => item.id === chapter.dataset.id);
+            setChapterLocation(chapterData, null);
+            syncChapterUrl(chapterData, null);
+          }
         }
       }));
       $$('[data-mark]', wrap).forEach(el => el.addEventListener('click', () => {
@@ -850,23 +948,51 @@
       });
       b.classList.add('on');
       b.setAttribute('aria-pressed', 'true');
-      filterPart = b.dataset.part; build();
+      filterPart = b.dataset.part;
+      build();
+      setChapterLocation(null, null);
+      syncChapterUrl(null, null);
     }));
     build();
-    const open = new URLSearchParams(location.search).get('open');
-    if (open) {
-      const chapter = D.chapters.find(c => c.id === open);
-      const el = chapter ? document.getElementById(chapter.id) : null;
-      if (el) {
-        el.classList.add('open');
-        const head = $('.ch-head', el), body = $('.ch-body', el);
-        body.style.maxHeight = body.scrollHeight + 40 + 'px';
-        body.setAttribute('aria-hidden', 'false');
-        body.removeAttribute('inert');
-        head.setAttribute('aria-expanded', 'true');
-        loadChapterTextbook(chapter.id, el);
-        el.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
-      }
+    const params = new URLSearchParams(location.search);
+    const requestedChapter = D.chapters.find(chapter => chapter.id === params.get('open'));
+    const hashId = location.hash.slice(1);
+    const hashSection = D.chapters.flatMap(chapter => chapter.sections.map(section => ({ chapter, section })))
+      .find(item => sectionAnchorId(item.section.n) === hashId);
+    const sectionId = params.get('section');
+    const requestedSection = sectionId
+      ? D.chapters.flatMap(chapter => chapter.sections.map(section => ({ chapter, section })))
+        .find(item => item.section.n === sectionId)
+      : hashSection;
+    const chapter = requestedSection?.chapter || requestedChapter;
+    const el = chapter ? document.getElementById(chapter.id) : null;
+    if (el) {
+      el.classList.add('open');
+      const head = $('.ch-head', el), body = $('.ch-body', el);
+      body.style.maxHeight = body.scrollHeight + 40 + 'px';
+      body.setAttribute('aria-hidden', 'false');
+      body.removeAttribute('inert');
+      head.setAttribute('aria-expanded', 'true');
+      const lesson = requestedSection ? $(`#${sectionAnchorId(requestedSection.section.n)}`, el) : null;
+      if (lesson) lesson.open = true;
+      setChapterLocation(
+        chapter,
+        requestedSection?.section || null,
+        Boolean(sectionId && !requestedSection)
+      );
+      const loadRequest = loadChapterTextbook(chapter.id, el);
+      const scrollTarget = lesson ? $('summary', lesson) : head;
+      Promise.resolve(loadRequest).then(() => requestAnimationFrame(() => {
+        scrollTarget.scrollIntoView({
+          block: 'start',
+          behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
+        });
+        scrollTarget.focus({ preventScroll: true });
+      }));
+    } else if (params.has('open')) {
+      if (locationLabel) locationLabel.textContent = `未找到章节「${params.get('open')}」，请使用下方目录选择章节。`;
+    } else {
+      setChapterLocation(null, null);
     }
     window.addEventListener('resize', () => {
       $$('.chapter.open', wrap).forEach(ch => {
@@ -886,8 +1012,8 @@
     const next = D.chapters.find(chapter => !completed.has(chapter.id));
     const continueLink = $('#continueLearning');
     if (continueLink) {
-      continueLink.href = next ? `chapters.html?open=${encodeURIComponent(next.id)}` : 'chapters.html';
-      continueLink.textContent = next ? `继续：第 ${next.n} 章 →` : '全部完成 · 回顾章节 →';
+      continueLink.href = next ? chapterHref(next.id, next.sections[0]?.n) : 'chapters.html#chapter-catalog';
+      continueLink.textContent = next ? `继续：第 ${next.n} 章 · ${next.sections[0]?.n} →` : '全部完成 · 回顾章节 →';
     }
   }
   function skillProgress(saved = store.get('skills', {})) {
@@ -938,7 +1064,7 @@
             <div class="card" style="margin-top:16px">
               <div class="num">HOW TO READ</div>
               <h3 style="margin:10px 0 10px">这张表怎么用</h3>
-              <p>不要看最高那一格，看<b style="color:var(--txt)">相邻两级的增量</b>：增量突然变小的那一级，就是该卡的瓶颈位置。把它和 <a style="color:var(--acc)" href="chapters.html?open=c01">roofline</a> 一起看，才知道是算力到顶还是带宽到顶。</p>
+              <p>不要看最高那一格，看<b style="color:var(--txt)">相邻两级的增量</b>：增量突然变小的那一级，就是该卡的瓶颈位置。把它和 <a style="color:var(--acc)" href="chapters.html?open=c01&amp;section=1.1#section-1-1">第 1.1 节 Roofline</a> 一起看，才知道是算力到顶还是带宽到顶。</p>
             </div>
             <div class="notice" style="margin-top:16px"><div><b>口径</b><div style="margin-top:6px">百分比为同一卡、同一精度、同一 shape 下相对该基线实现的比值；换卡换形状都必须重测，不可跨卡比较。</div></div></div>
           </div>
@@ -1141,13 +1267,25 @@
   /* ---------- home ---------- */
   function renderHome() {
     const resourceCount = D.resources.length;
+    const statCounts = {
+      chapters: D.chapters.length,
+      layers: D.layers.length,
+      kernels: D.kernels.length,
+      resources: resourceCount
+    };
+    $$('[data-stat]').forEach(stat => {
+      const count = statCounts[stat.dataset.stat];
+      const value = $('b[data-count]', stat);
+      if (value && Number.isInteger(count)) value.dataset.count = String(count);
+      if (value) stat.setAttribute('aria-label', `${count} ${stat.dataset.stat === 'chapters' ? '章课程目录' : stat.dataset.stat === 'layers' ? '层软件栈导航' : stat.dataset.stat === 'kernels' ? '类算子实验' : '条开源资源与官方文档'}`);
+    });
     $$('[data-count-resource]').forEach(el => { el.dataset.count = String(resourceCount); });
     const resourceHeading = $('#resourceHeading');
     if (resourceHeading) resourceHeading.textContent = `${resourceCount} 条精选资源入口`;
     const lm = $('#layerMap');
     if (lm) {
-      lm.innerHTML = D.layers.map(l => `<a class="layer reveal" href="chapters.html?open=${encodeURIComponent(l.ch)}">
-        <div class="lv">${l.lv}</div><div class="nm">${esc(l.nm)}</div><div class="ds">${esc(l.ds)}</div></a>`).join('');
+      lm.innerHTML = D.layers.map(l => `<a class="layer reveal" href="${esc(chapterHref(l.ch, l.section))}" aria-label="${esc(l.lv)} ${esc(l.nm)}，第 ${esc(l.section)} 节">
+        <div class="lv">${l.lv}</div><div class="nm">${esc(l.nm)}</div><div class="ds">${esc(l.ds)} · ${esc(l.section)} →</div></a>`).join('');
     }
     const pg = $('#partGrid');
     if (pg) {
@@ -1155,7 +1293,7 @@
         const chs = D.chapters.filter(c => c.part === p.id);
         const hours = chs.reduce((a, c) => a + (parseInt(c.time, 10) || 0), 0);
         if (!chs.length) return '';
-        return `<a class="card reveal" href="chapters.html?open=${encodeURIComponent(chs[0].id)}">
+        return `<a class="card reveal" href="${esc(chapterHref(chs[0].id, chs[0].sections[0]?.n))}">
           <div class="num" style="color:${p.color}">PART ${p.range}</div>
           <h3 style="margin:10px 0 6px">${esc(p.name)}</h3>
           <p>${esc(p.desc)}</p>
@@ -1170,13 +1308,18 @@
     }
     const feat = $('#featCh');
     if (feat) {
-      const ids = ['c06', 'c09', 'c16', 'c22', 'c11', 'c19'];
-      feat.innerHTML = ids.map(id => {
+      const featured = [
+        ['c06', '6.10'], ['c09', '9.3'], ['c16', '16.5'],
+        ['c22', '22.1'], ['c11', '11.6'], ['c19', '19.1']
+      ];
+      feat.innerHTML = featured.map(([id, sectionId]) => {
         const c = D.chapters.find(x => x.id === id);
         if (!c) return '';
-        return `<a class="card reveal" href="chapters.html?open=${encodeURIComponent(c.id)}">
+        const section = c.sections.find(item => item.n === sectionId);
+        return `<a class="card reveal" href="${esc(chapterHref(c.id, sectionId))}">
           <div class="num">CH ${String(c.n).padStart(2, '0')} · ${c.level}</div>
           <h3 style="margin:10px 0 8px">${esc(c.title)}</h3>
+          ${section ? `<p class="featured-section">${esc(section.n)} · ${esc(section.t)}</p>` : ''}
           <p>${esc(c.gate)}</p>
           <div style="margin-top:14px"><span class="tag">${c.time}</span> <span class="tag">${c.cards}</span></div>
         </a>`;

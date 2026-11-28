@@ -12,12 +12,12 @@ window.DB = {
   ],
 
   layers: [
-    { lv:'L5', nm:'模型与服务', ds:'vLLM · SGLang · Megatron', ch:'c14' },
-    { lv:'L4', nm:'框架适配', ds:'ATen · Dispatcher · PrivateUse1', ch:'c16' },
-    { lv:'L3', nm:'算子库与通信库', ds:'CUTLASS · NCCL · TopsAten', ch:'c05' },
-    { lv:'L2', nm:'编译器与 IR', ds:'NVCC · TileIR · BRCC', ch:'c04' },
-    { lv:'L1', nm:'驱动与运行时', ds:'Stream · Event · Allocator', ch:'c03' },
-    { lv:'L0', nm:'硬件', ds:'SM · GCU · MLU · NPU', ch:'c02' }
+    { lv:'L5', nm:'模型与服务', ds:'vLLM · SGLang · Megatron', ch:'c14', section:'14.1' },
+    { lv:'L4', nm:'框架适配', ds:'ATen · Dispatcher · PrivateUse1', ch:'c16', section:'16.2' },
+    { lv:'L3', nm:'算子库与通信库', ds:'CUTLASS · NCCL · TopsAten', ch:'c05', section:'5.3' },
+    { lv:'L2', nm:'编译器与 IR', ds:'NVCC · TileIR · BRCC', ch:'c04', section:'4.5' },
+    { lv:'L1', nm:'驱动与运行时', ds:'Stream · Event · Allocator', ch:'c03', section:'3.1' },
+    { lv:'L0', nm:'硬件', ds:'SM · GCU · MLU · NPU', ch:'c02', section:'2.1' }
   ],
 
   chapters: [

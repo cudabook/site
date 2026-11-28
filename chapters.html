@@ -31,7 +31,7 @@
     <div class="pg-head">
       <div class="kicker">CURRICULUM · 24 CHAPTERS</div>
       <h1 style="margin-top:12px">知识体系：按依赖顺序，一章一章过</h1>
-      <p class="lead" style="margin-top:14px">每章提供学习目标、可执行实验和参考资料；每节包含概念讲解、技术拆解、实践路径与验收要点。独立长篇教材按章拆分并按需加载：当前第 1 章已扩展为完整推导、实验、练习与项目，其余章节继续逐章深化。性能结论必须绑定设备、软件版本和测量口径。</p>
+      <p class="lead" style="margin-top:14px">从章级目标进入具体小节：每节显示编号与标题，并提供概念、技术拆解、实践路径和验收要点；展开章节可查看对应教材、图表、公式、实验与参考资料。性能结论必须绑定设备、软件版本和测量口径。</p>
     </div>
 
     <div class="grid g2" style="margin:26px 0 6px;align-items:center">
@@ -50,7 +50,15 @@
       </div>
     </div>
 
-    <div class="section" style="padding-top:34px">
+    <section class="section" id="chapter-catalog" aria-labelledby="catalogHeading" style="padding-top:34px">
+      <div class="section-head catalog-heading" style="margin-bottom:12px">
+        <div>
+          <div class="kicker">CHAPTER → SECTION</div>
+          <h2 id="catalogHeading" style="margin-top:10px">24 章课程目录</h2>
+        </div>
+        <span class="muted" style="font-size:12px">展开章节查看节号；支持按板块筛选与精确小节链接</span>
+      </div>
+      <p class="chapter-location" id="chapterLocation" role="status" aria-live="polite">当前位置：请选择章节；展开后可按编号查看小节，分享链接也会保留具体定位。</p>
       <div class="section-head" style="margin-bottom:16px">
         <div class="chips" id="partChips" role="group" aria-label="按课程板块筛选章节">
           <button type="button" class="chip on" data-part="all" aria-pressed="true">全部 24 章</button>
@@ -66,7 +74,7 @@
         <span class="muted mono" style="font-size:12px">L1 基础 · L2 进阶 · L3 研究</span>
       </div>
       <div id="chapterList"></div>
-    </div>
+    </section>
 
     <div class="section">
       <div class="grid g3">

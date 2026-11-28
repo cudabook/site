@@ -12,7 +12,7 @@ Use the following pages as the canonical overview of the site's topics:
 - [Open-source resources](https://www.cudabook.com/resources.html): curated project repositories and documentation grouped by topic.
 - The site includes browser-local chapter progress, skill self-assessment, and bookmarks for chapters, kernel experiments, and resources. These are stored on the current device and are not synchronized.
 
-Open-source collaboration and content feedback: ascend@gudabook.com
+Open-source collaboration and content feedback: ascend@cudabook.com
 
 ## Data and interpretation
 

@@ -37,29 +37,37 @@
       <h1 class="reveal">把每一个算子，<br>跑成一条<span class="grad">可复现的曲线</span>。</h1>
       <p class="lead reveal">不是为了讲清楚 CUDA 语法，而是为了回答一个问题：<b style="color:var(--txt)">这个算子在这张卡上，到底能到峰值的百分之几，卡在哪一级。</b>从度量语言到国产芯片适配，24 章按「度量 → 内核 → 算子 → 系统 → 框架 → 多后端」装配。</p>
       <div class="btn-row reveal">
-        <a class="btn btn-primary" href="chapters.html">进入 24 章体系 <span>→</span></a>
+        <a class="btn btn-primary" href="chapters.html#chapter-catalog">浏览 24 章课程目录 <span aria-hidden="true">→</span></a>
         <a class="btn btn-ghost" href="kernel.html">看算子实验</a>
         <a class="btn btn-ghost" href="bench.html">跑分库</a>
       </div>
 
-      <div class="hero-stats">
-        <div class="stat reveal"><b data-count="24">24</b><span>章 · 节级目录</span></div>
-        <div class="stat reveal"><b data-count="6">6</b><span>层软件栈 · 国际↔国产双列</span></div>
-        <div class="stat reveal"><b data-count="5">5</b><span>可交互算子阶梯</span></div>
-        <div class="stat reveal"><b data-count="39" data-count-resource>39</b><span>开源资源与官方文档入口</span></div>
-      </div>
+      <nav class="hero-stats" aria-label="站点内容入口">
+        <a class="stat reveal" data-stat="chapters" href="chapters.html#chapter-catalog" aria-label="浏览 24 章课程目录">
+          <b data-count="24">24</b><span>章 · 节级课程目录</span><span class="stat-link">浏览章节与小节 <span aria-hidden="true">→</span></span>
+        </a>
+        <a class="stat reveal" data-stat="layers" href="#software-stack" aria-label="查看六层软件栈导航">
+          <b data-count="6">6</b><span>层软件栈 · 国际与国产对照</span><span class="stat-link">查看六层对应章节 <span aria-hidden="true">→</span></span>
+        </a>
+        <a class="stat reveal" data-stat="kernels" href="kernel.html#kTabs" aria-label="查看五类算子实验">
+          <b data-count="5">5</b><span>类可交互算子实验</span><span class="stat-link">进入算子实验 <span aria-hidden="true">→</span></span>
+        </a>
+        <a class="stat reveal" data-stat="resources" href="resources.html#resList" aria-label="浏览 39 条开源资源与官方文档">
+          <b data-count="39" data-count-resource>39</b><span>条开源资源与官方文档</span><span class="stat-link">浏览资源目录 <span aria-hidden="true">→</span></span>
+        </a>
+      </nav>
     </div>
   </section>
 
   <!-- STACK -->
-  <section class="section">
+  <section class="section" id="software-stack">
     <div class="wrap">
       <div class="section-head">
         <div>
           <div class="kicker">SOFTWARE STACK</div>
           <h2 style="margin-top:10px">一个算子要穿过六层，才落到硬件上</h2>
         </div>
-        <a class="chip" href="chapters.html">看全部章节 →</a>
+        <a class="chip" href="chapters.html#chapter-catalog">看全部章节 →</a>
       </div>
       <div class="stack" id="layerMap"></div>
       <p class="muted" style="font-size:12.8px;margin-top:14px">点任意一层，直接跳到对应章节。国产适配不是单独一章，而是每一层都有一列对照。</p>
@@ -90,7 +98,7 @@
           <h3 style="margin:10px 0 8px">工程师路径</h3>
           <p>要能上手改算子。跳过编译层细节，直奔 GEMM 阶梯、FA2、Dispatcher 与国产插件。</p>
           <div style="margin-top:14px;display:flex;flex-wrap:wrap;gap:6px">
-            <a class="tag" href="chapters.html?open=c06">6 CUDA</a><a class="tag" href="chapters.html?open=c09">9 Attention</a><a class="tag" href="chapters.html?open=c16">16 Dispatcher</a><a class="tag" href="chapters.html?open=c22">22 适配</a>
+            <a class="tag" href="chapters.html?open=c06&amp;section=6.10#section-6-10">6.10 GEMM 阶梯</a><a class="tag" href="chapters.html?open=c09&amp;section=9.3#section-9-3">9.3 FA2</a><a class="tag" href="chapters.html?open=c16&amp;section=16.2#section-16-2">16.2 Dispatcher</a><a class="tag" href="chapters.html?open=c22&amp;section=22.3#section-22-3">22.3 自写 kernel</a>
           </div>
         </div>
         <div class="card reveal">
@@ -98,7 +106,7 @@
           <h3 style="margin:10px 0 8px">研究者路径</h3>
           <p>关心机制与前沿。先补编译器/IR 与自动生成，再看量化误差谱与 MoE 通信重叠。</p>
           <div style="margin-top:14px;display:flex;flex-wrap:wrap;gap:6px">
-            <a class="tag" href="chapters.html?open=c04">4 编译器</a><a class="tag" href="chapters.html?open=c08">8 DSL</a><a class="tag" href="chapters.html?open=c11">11 量化</a><a class="tag" href="chapters.html?open=c23">23 自动生成</a>
+            <a class="tag" href="chapters.html?open=c04&amp;section=4.5#section-4-5">4.5 Tile IR</a><a class="tag" href="chapters.html?open=c08&amp;section=8.3#section-8-3">8.3 TileLang</a><a class="tag" href="chapters.html?open=c11&amp;section=11.1#section-11-1">11.1 数值格式</a><a class="tag" href="chapters.html?open=c23&amp;section=23.3#section-23-3">23.3 自动生成</a>
           </div>
         </div>
         <div class="card reveal">
