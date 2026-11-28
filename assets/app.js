@@ -139,7 +139,11 @@
           <div>
             <h4>关于与联系</h4>
             <p>聚焦 GPU 算子、异构计算与大模型系统性能，提供原理讲解、工程案例和可复现实验。</p>
-            <p style="margin-top:10px">开源协作与内容反馈：<a class="ftr-contact" href="mailto:ascend@cudabook.com">ascend@cudabook.com</a></p>
+            <p style="margin-top:10px">内容勘误、改进建议与功能反馈，欢迎通过 GitHub Issues 提交。</p>
+            <a class="ftr-issue" href="https://github.com/cudabook/site/issues/new" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub Issues 新建问题反馈">
+              提交问题反馈 <span aria-hidden="true">↗</span>
+            </a>
+            <p class="ftr-email">邮件联系：<a class="ftr-contact" href="mailto:ascend@cudabook.com">ascend@cudabook.com</a></p>
           </div>
         </div>
         <div class="ftr-btm">

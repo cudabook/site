@@ -333,6 +333,10 @@ body.drawer-open{overflow:hidden}
 .bookmark-badge[hidden]{display:none}
 .ftr .ftr-contact{display:inline-block;padding:0;color:var(--acc);font-size:13px;font-weight:600;overflow-wrap:anywhere}
 .ftr .ftr-contact:hover{text-decoration:underline}
+.ftr .ftr-issue{display:inline-flex;align-items:center;gap:8px;min-height:36px;margin-top:8px;padding:7px 10px;border:1px solid rgba(62,224,192,.3);border-radius:8px;background:rgba(62,224,192,.06);color:var(--acc);font-size:12.5px;font-weight:650;line-height:1.4;text-decoration:none;transition:background .16s,border-color .16s}
+.ftr .ftr-issue:hover{border-color:var(--acc);background:rgba(62,224,192,.12)}
+.ftr .ftr-issue:focus-visible{outline:2px solid var(--acc);outline-offset:3px}
+.ftr .ftr-email{margin-top:10px}
 .learning-drawer>.kicker{margin-top:8px}
 .learning-storage-note{margin:0 0 22px;color:var(--mut);font-size:12.5px}
 .learning-section{padding:18px 0;border-top:1px solid var(--line)}
