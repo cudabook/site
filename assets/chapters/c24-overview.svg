@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" role="img" aria-labelledby="title desc">
+<title id="title">工程化与验收七块报告</title><desc id="desc">从决策和范围经版本、精度、性能、稳定性到维护和合规，形成Go或No-Go结论。</desc>
+<rect width="960" height="540" fill="#10131a"/><g font-family="sans-serif" fill="#eef3ff" text-anchor="middle">
+<text x="480" y="42" font-size="26" font-weight="700">上线验收七块结构</text>
+<g fill="#171d29" stroke="#94a3b8" stroke-width="3">
+<rect x="70" y="90" width="250" height="80" rx="10"/><rect x="355" y="90" width="250" height="80" rx="10"/><rect x="640" y="90" width="250" height="80" rx="10"/>
+<rect x="70" y="205" width="250" height="80" rx="10"/><rect x="355" y="205" width="250" height="80" rx="10"/><rect x="640" y="205" width="250" height="80" rx="10"/>
+<rect x="355" y="320" width="250" height="80" rx="10"/>
+</g>
+<g fill="#eef3ff" font-size="18"><text x="195" y="125">1 决策与范围</text><text x="480" y="125">2 工作负载</text><text x="765" y="125">3 版本矩阵</text><text x="195" y="240">4 精度与任务</text><text x="480" y="240">5 性能与资源</text><text x="765" y="240">6 稳定与故障</text><text x="480" y="355">7 维护、来源与合规</text></g>
+<rect x="300" y="440" width="360" height="60" rx="12" fill="#1f2a24" stroke="#4ade80" stroke-width="3"/><text x="480" y="478" font-size="22" fill="#4ade80">Go 仅当全部硬门通过</text>
+</g></svg>

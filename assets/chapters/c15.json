@@ -1,0 +1,622 @@
+{
+  "schemaVersion": 1,
+  "chapterId": "c15",
+  "title": "从 nn.Module 到 kernel",
+  "subtitle": "追踪张量的逻辑视图、布局、前中后端分发和执行模式，解释一次模型调用如何成为设备工作。",
+  "estimatedStudyHours": 7,
+  "readingGuide": "沿同一个可复现的 x @ w 示例向下追踪：Python/module 调用、算子语义、dispatcher、设备后端、kernel launch 与异步完成。每一步都记录 shape、stride、dtype、设备和边界。最终画出时间线，标明至少三个非计算时间来源；不要仅凭 API 名称猜测实际 kernel。",
+  "outcomes": [
+    "用 storage、size、stride 和 storage offset 解释张量视图与地址计算。",
+    "比较 contiguous 与 channels_last 的逻辑 shape 和物理布局。",
+    "描绘 nn.Module 到 ATen/dispatcher/backend/kernel 的调用路径。",
+    "区分前端算子选择、中端 dispatch 和后端实现选择。",
+    "比较 eager、CUDA Graph 和 torch.compile 的提交/捕获/编译行为及验证边界。"
+  ],
+  "prerequisites": [
+    "会使用 Python、PyTorch Tensor、nn.Module 和矩阵乘法。",
+    "理解 CPU/GPU 异步执行、内存地址和基本 stride 概念。",
+    "若没有 CUDA GPU，可用 CPU 与 profiler/源码静态路径学习；不要将 CPU 结果称为 GPU kernel 测量。"
+  ],
+  "resources": [
+    {
+      "label": "下载：Tensor stride 地址计算示例",
+      "path": "assets/chapters/c15/stride_address_reference.py",
+      "description": "根据 shape、stride、storage offset 和元素字节数计算地址偏移；不检查底层 storage 容量。"
+    }
+  ],
+  "roadmap": [
+    ["1 · 表示", "从 storage 与 stride 还原元素地址。"],
+    ["2 · 布局", "观察 channels_last 与数据重排成本。"],
+    ["3 · 调用", "跟踪 x @ w 的五层实现链。"],
+    ["4 · 分发", "区分前端、中端、后端职责。"],
+    ["5 · 执行", "比较 eager、CUDA Graph 与 compile 的时间线。"]
+  ],
+  "notation": [
+    ["storage", "张量底层存储区域；多个 view 可能共享同一 storage。"],
+    ["size", "各维元素数量，即逻辑形状。"],
+    ["stride", "沿某维增加一个索引时 storage offset 增量，单位为元素。"],
+    ["offset", "张量逻辑索引 (i0,…,in) 对应的 storage 元素偏移。"],
+    ["NCHW/NHWC", "逻辑维度命名顺序；channels_last 通常指物理 stride 格局，不必改变逻辑 shape。"]
+  ],
+  "sections": [
+    {
+      "id": "15.1",
+      "title": "Tensor 三要素：Storage / size / stride",
+      "purpose": "理解一个 Tensor 是逻辑索引到 storage 地址的映射，而不是必须连续的独立数组。",
+      "sections": [
+        {
+          "heading": "从逻辑索引到物理地址",
+          "paragraphs": [
+            "Tensor 的 size 描述每个维度可取的索引范围，stride 描述逻辑坐标变化时 storage 偏移如何变化，storage 与 storage offset 确定实际起点。对 rank-n 张量，元素地址可由 base + element_size×(storage_offset+Σd i_d·stride_d) 计算。stride 单位通常以元素计，不能误乘/漏乘元素字节数。",
+            "切片、转置和窄视图可共享同一 storage，因而逻辑 shape 变化不必复制数据。非连续张量的某些 kernel 可直接按 stride 访问，另一些会先 materialize contiguous 副本。是否发生复制取决于算子、后端和实现；对性能归因要检查 profiler、指针/别名和实际调用，而不是看 API 链表猜测。"
+          ],
+          "equations": [
+            {
+              "label": "Tensor 元素地址映射",
+              "mathml": "<mrow><mi>addr</mi><mo>(</mo><msub><mi>i</mi><mn>0</mn></msub><mo>,…</mo><mo>)</mo><mo>=</mo><mi>base</mi><mo>+</mo><mi>element_size</mi><mo>×</mo><mo>(</mo><mi>storage_offset</mi><mo>+</mo><munderover><mo>∑</mo><mrow><mi>d</mi><mo>=</mo><mn>0</mn></mrow><mi>n</mi></munderover><msub><mi>i</mi><mi>d</mi></msub><msub><mi>stride</mi><mi>d</mi></msub><mo>)</mo></mrow>",
+              "explanation": "假设 stride 以元素为单位；索引范围由 size 限定。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "非连续转置的 storage 地址",
+              "given": "二维连续张量 size=(2,3)、stride=(3,1)、storage_offset=0，元素宽 4 bytes；转置 view 的 size=(3,2)、stride=(1,3)。求 view[2,1] 字节地址偏移。",
+              "steps": [
+                "元素偏移为 0+2×1+1×3=5 个元素。",
+                "字节偏移为 5×4=20 bytes。",
+                "该位置对应原张量索引 [1,2]，线性偏移同为 1×3+2=5。"
+              ],
+              "conclusion": "转置 view 不需重排也能表示；对其执行某些操作时后端可能选择复制或支持 stride 访问。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c15-overview.svg",
+            "alt": "逻辑 Tensor 索引经 size 和 stride 映射到共享 storage 的非连续元素位置。",
+            "caption": "地址映射示意；实际 Tensor 还包括 dtype、设备、offset 和其他元数据。"
+          },
+          "table": {
+            "caption": "视图操作的常见影响",
+            "headers": ["操作", "逻辑变化", "可能的物理行为"],
+            "rows": [
+              ["transpose", "交换 size 维", "改变 stride，通常可形成 view"],
+              ["slice", "缩小 size、可能改 offset", "可能共享 storage"],
+              ["contiguous", "保持逻辑值", "必要时分配并复制"],
+              ["reshape", "改变逻辑 shape", "可 view 或在需要时复制"]
+            ]
+          }
+        },
+        {
+          "heading": "连续性、别名与安全读写",
+          "paragraphs": [
+            "连续性是 stride 与预期顺序相符的属性，不是 Tensor 是否“完整”的同义词。view 若跨越不兼容 stride 可能失败；reshape 可以在必要时创建副本，具体语义查 PyTorch 文档。多个视图共享 storage 时，原地写入会影响其他别名，并受 autograd/version counter 等规则约束。",
+            "自定义 kernel 应根据 stride 做地址计算，验证负 stride、零 stride 广播、不同 offset 和非连续布局是否受支持；若不支持，应明确拒绝或先转换。无界地假设 contiguous 会造成静默错值。性能测试要报告转换是否在计时范围内，以及输入是否已被预处理。"
+          ],
+          "equations": [
+            {
+              "label": "二维张量的线性元素偏移",
+              "mathml": "<mrow><mi>o</mi><mo>=</mo><mi>storage_offset</mi><mo>+</mo><mi>i</mi><msub><mi>s</mi><mn>0</mn></msub><mo>+</mo><mi>j</mi><msub><mi>s</mi><mn>1</mn></msub></mrow>",
+              "explanation": "0≤i<size0 且 0≤j<size1；偏移以元素计。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "切片偏移计算",
+              "given": "底层一维数组元素大小 4 bytes；二维 view 起始 storage_offset=2，stride=(5,1)，索引 (1,2)。",
+              "steps": [
+                "元素偏移=2+1×5+2×1=9。",
+                "相对 storage 起点的字节偏移=9×4=36 bytes。",
+                "合法性仍需检查 size 边界和底层 storage 长度。"
+              ],
+              "conclusion": "offset/stride 推导给出地址位置，不保证该地址可访问；还需验证存储范围。"
+            }
+          ],
+          "commonErrors": [
+            "认为 transpose 必然复制整个 Tensor。",
+            "把 stride 的元素单位误当成 byte。",
+            "假定 reshape 永远是 view。",
+            "在自定义 kernel 中忽略 offset、广播或非连续输入。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "Tensor Storage、Size 与 Stride 地址验证",
+        "goal": "通过 PyTorch 打印 storage、size、stride、offset 并手算转置/切片元素地址。",
+        "setup": [
+          "准备 CPU PyTorch 环境和已知值的连续 Tensor。",
+          "创建转置 view、切片 view 和 contiguous 副本。",
+          "记录 size、stride、storage offset 与 dtype 字节数。"
+        ],
+        "steps": [
+          "创建已知值的二维 Tensor 并记录 size/stride。",
+          "生成 transpose 与 slice，检查是否共享 storage。",
+          "选取若干逻辑索引，用公式计算 storage 偏移。",
+          "与 Tensor 数值和底层 storage 内容核对。",
+          "对非连续输入执行相关算子并通过 profiler/接口检查是否产生物化。"
+        ],
+        "acceptance": [
+          "手算偏移与 size/stride 完全对应。",
+          "明确区分共享 view 和复制结果。",
+          "不根据连续性单一属性臆断某 kernel 必定复制。"
+        ],
+        "limitations": "CPU 观察的物化路径不保证 CUDA 后端相同；具体操作和版本可能改变实现。"
+      },
+      "exercises": [
+        {
+          "question": "某二维 view 的 storage_offset=1、stride=(4,1)，元素 (2,1) 的元素偏移是多少？",
+          "answer": "1+2×4+1×1=10 个元素。"
+        },
+        {
+          "question": "转置一个连续二维 Tensor 后，为何 size 交换并不意味着数据已按新顺序复制？",
+          "answer": "转置可返回共享 storage 的 view，只改变 size/stride 映射；物理重排仅在后续操作要求或实现选择时发生。"
+        }
+      ]
+    },
+    {
+      "id": "15.2",
+      "title": "layout 与 channels_last 到底省了什么",
+      "purpose": "比较逻辑 NCHW 与物理 channels_last stride，并分析布局转换成本是否值得。",
+      "sections": [
+        {
+          "heading": "逻辑维度顺序与物理 stride",
+          "paragraphs": [
+            "PyTorch 的 channels_last 通常保留逻辑 NCHW shape，而使物理 stride 更接近 NHWC 次序，以便通道维相邻访问。它不是简单地把 Tensor shape 改成 NHWC；算子仍使用逻辑维度索引，kernel 依据 stride 和 memory format 选择访问方式。具体算子是否支持该格式须查对应 API 文档和后端实现。",
+            "对卷积等按通道处理的工作负载，channels_last 可能改善访问合并或匹配特定 kernel，但转换成本、邻接算子兼容性和数据复用决定整体收益。若模型中间算子不支持该布局，隐式转换可能抵消卷积加速。必须测完整模型而不仅测单个卷积，并检查每一层的输入输出 stride 是否连续传递。"
+          ],
+          "equations": [
+            {
+              "label": "NCHW 逻辑 shape 的两类 stride",
+              "mathml": "<mrow><mtext>NCHW contiguous</mtext><mo>:</mo><mo>(</mo><mi>CHW</mi><mo>,</mo><mi>HW</mi><mo>,</mo><mi>W</mi><mo>,</mo><mn>1</mn><mo>)</mo><mo>;</mo><mtext>channels_last</mtext><mo>:</mo><mo>(</mo><mi>HWC</mi><mo>,</mo><mn>1</mn><mo>,</mo><mi>WC</mi><mo>,</mo><mi>C</mi><mo>)</mo></mrow>",
+              "explanation": "表示逻辑 size=(N,C,H,W)，忽略 padding/特殊 stride；只有尺寸大于 1 的维度对连续性判断通常有意义。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "NCHW 张量的两种 stride",
+              "given": "逻辑 shape=(N,C,H,W)=(2,3,4,5)。",
+              "steps": [
+                "NCHW contiguous stride=(C×H×W,H×W,W,1)=(60,20,5,1)。",
+                "channels_last stride=(H×W×C,1,W×C,C)=(60,1,15,3)。",
+                "两者逻辑 shape 一致，但相邻地址对应的维度不同。"
+              ],
+              "conclusion": "具体 Tensor 的 memory_format 判定按 PyTorch 对 size=1 维等边界的定义执行。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c15-overview.svg",
+            "alt": "同一逻辑 NCHW 张量以两组不同 stride 映射到连续物理存储。",
+            "caption": "内存格式概念对照；元素值与逻辑索引保持一致。"
+          }
+        },
+        {
+          "heading": "何时省下搬运，何时增加转换",
+          "paragraphs": [
+            "布局的收益来自目标 kernel 更适配访问方向、向量宽度或矩阵 tile；它不是内存容量压缩。性能提升需考虑输入转换、输出布局、后续算子、缓存命中与 kernel 选择。若输入已经是 channels_last，单算子计时可反映其局部表现；端到端则需计入第一次转换和所有格式回退。",
+            "部署中常见错误是显式或隐式频繁切换 contiguous 与 channels_last，导致额外拷贝和峰值内存增加。可以在模型边界转换一次并维持格式，但须逐算子验证语义、autograd 和 backend 支持。若 shape 中某维为 1，连续性标志的细节可能产生看似不同的 stride，避免仅凭打印结果做错误结论。"
+          ],
+          "table": {
+            "caption": "布局评估表",
+            "headers": ["检查项", "问题", "证据"],
+            "rows": [
+              ["算子支持", "关键算子是否接受该 memory format？", "文档、dispatch/trace"],
+              ["转换次数", "何处发生 materialize？", "Profiler 与内存分配"],
+              ["完整路径", "后续算子是否保留布局？", "端到端时间线"],
+              ["边界 shape", "尺寸为 1/小通道如何处理？", "实际 size/stride 测试"]
+            ]
+          },
+          "workedExamples": [
+            {
+              "title": "布局转换的 break-even",
+              "given": "一次性输入布局转换 0.8 ms；新布局让后续 4 次调用每次节省 0.25 ms，其他成本不变。",
+              "steps": [
+                "总节省为 4×0.25=1.0 ms。",
+                "扣除转换后净节省 1.0−0.8=0.2 ms。",
+                "若只执行 2 次，节省 0.5 ms，小于转换成本，净增加 0.3 ms。"
+              ],
+              "conclusion": "该 break-even 仅针对给定次数与假设；真实模型还需测内存和调度成本。"
+            }
+          ],
+          "commonErrors": [
+            "把 channels_last 当成逻辑 NHWC shape。",
+            "认为更好的单算子时间自动使模型更快。",
+            "忽略布局转换、隐式 contiguous 和显存峰值。",
+            "未测试小维度或不支持该格式的算子。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "Contiguous 与 Channels Last 路径比较",
+        "goal": "对同一模型片段比较 contiguous 和 channels_last 的 stride、转换次数及整体耗时。",
+        "setup": [
+          "准备相同逻辑 shape 的 contiguous 与 channels_last 输入。",
+          "记录 PyTorch 版本、设备、shape、warmup 和内存格式。",
+          "无 GPU 时仅观察 CPU 语义，不推断 CUDA 性能。"
+        ],
+        "steps": [
+          "创建逻辑 shape 相同的两种 memory format 输入。",
+          "打印 stride、is_contiguous 与 channels_last 标志。",
+          "运行一段包含多个相邻算子的片段。",
+          "用 profiler 查找隐式拷贝或格式转换。",
+          "分别测预转换单算子与含转换的完整路径。"
+        ],
+        "acceptance": [
+          "逻辑值和输出数值满足同一容差。",
+          "报告区分布局本身与转换开销。",
+          "完整路径时间来自目标执行设备实测或明确标为 CPU 实验。"
+        ],
+        "limitations": "布局收益依硬件、算子、shape 与版本变化；CPU 结果不能预测 CUDA kernel 性能。"
+      },
+      "exercises": [
+        {
+          "question": "shape=(1,2,3,4) 的 NCHW contiguous stride 是什么？",
+          "answer": "(C×H×W,H×W,W,1)=(24,12,4,1)。"
+        },
+        {
+          "question": "布局转换耗时 1.2 ms，后续 3 次调用各省 0.5 ms，净节省多少？",
+          "answer": "3×0.5−1.2=0.3 ms。若其他开销不变，净节省 0.3 ms。"
+        }
+      ]
+    },
+    {
+      "id": "15.3",
+      "title": "一次 x @ w 的五层调用链",
+      "purpose": "从 Python 表达式追踪到硬件执行，理解每层负责的语义、分发和性能选择。",
+      "sections": [
+        {
+          "heading": "五层模型：表达式到设备工作",
+          "paragraphs": [
+            "一次 x @ w 可按五层观察：一是 Python 表达式/nn.Module 调用；二是 PyTorch 前端生成具有 shape、dtype 和语义的 ATen 算子；三是 dispatcher 根据设备、布局、autograd 和其他 dispatch key 选择实现；四是后端库或 ATen/native 实现挑选具体算法和 kernel；五是 CPU runtime 将工作排入设备 stream，GPU kernel 异步执行并写回结果。此分层是分析框架，不代表每次调用都有五个可见函数栈帧。",
+            "矩阵乘输出 shape 和合法维度由算子语义决定；后端可能调用 cuBLAS/cuBLASLt、其他库或自定义实现，具体选择依 PyTorch 版本、设备、shape、dtype、stride 和配置变化。不能把某个公开高层 API 直接等同于单一 kernel 名称。用 profiler、dispatch 日志或源码版本验证实际路径。"
+          ],
+          "equations": [
+            {
+              "label": "矩阵乘形状",
+              "mathml": "<mrow><mi>X</mi><mo>∈</mo><msup><mi>R</mi><mrow><mi>M</mi><mo>×</mo><mi>K</mi></mrow></msup><mo>,</mo><mi>W</mi><mo>∈</mo><msup><mi>R</mi><mrow><mi>K</mi><mo>×</mo><mi>N</mi></mrow></msup><mo>⇒</mo><mi>Y</mi><mo>=</mo><mi>XW</mi><mo>∈</mo><msup><mi>R</mi><mrow><mi>M</mi><mo>×</mo><mi>N</mi></mrow></msup></mrow>",
+              "explanation": "假设二维矩阵乘且内维 K 一致；批量/广播矩阵乘还需额外维度语义。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "矩阵乘 FLOPs 与输出形状",
+              "given": "X 为 (32,64)，W 为 (64,128)，每乘加计 2 FLOPs。",
+              "steps": [
+                "输出形状为 (32,128)。",
+                "工作量约 2×32×64×128=524,288 FLOPs。",
+                "旧输出 Y 不属于本题的纯 x@w 输入计算。"
+              ],
+              "conclusion": "该数字是数学计数，不包含分发、kernel launch、数据转换和内存开销。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c15-overview.svg",
+            "alt": "Python x@w 经过 ATen/Dispatcher、后端 kernel 选择和 runtime stream 后在设备执行。",
+            "caption": "五层调用链概念图；具体代码路径随版本和设备改变。"
+          }
+        },
+        {
+          "heading": "从时间线识别非计算开销",
+          "paragraphs": [
+            "Host 调用可能只提交 kernel，GPU 工作稍后异步完成。若每个小算子都从 Python 启动，host dispatch 和 launch 开销可能与 kernel 执行时间相当；隐式同步、数据拷贝、allocator、图捕获或编译也会增加非计算区间。CUDA event 计时需要尊重 stream 顺序，wall-clock 则需同步才能包含已提交设备工作。",
+            "定位调用链要将 Python profile、PyTorch profiler 和 CUDA/Nsight 时间线结合。一个 API 调用可能被拆成多个 kernel，也可能融合为一个；kernel 名字变化不一定是算法变化。版本升级后用相同 workload 重新检查 path、输出正确性和时间分布，不依赖旧版本的源码行号或选择行为。"
+          ],
+          "equations": [
+            {
+              "label": "调用 wall time 的概念分解",
+              "mathml": "<mrow><mi>T</mi><mo>=</mo><msub><mi>T</mi><mi>host</mi></msub><mo>+</mo><msub><mi>T</mi><mi>launch</mi></msub><mo>+</mo><msub><mi>T</mi><mi>device</mi></msub><mo>+</mo><msub><mi>T</mi><mi>sync</mi></msub></mrow>",
+              "explanation": "该分解是串行测量概念；host 与设备工作可重叠，真实 wall time 应从时间线测关键路径。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "小 kernel 的 host/设备占比",
+              "given": "假设一次串行调用 host+launch 为 20 μs，设备 kernel 为 5 μs，同步开销为 3 μs。",
+              "steps": [
+                "串行 wall time 为 20+5+3=28 μs。",
+                "设备 kernel 占比为 5/28≈17.9%。",
+                "只优化 kernel 20% 仅节省 1 μs，理想总时间约 27 μs。"
+              ],
+              "conclusion": "数据为演示假设；实际 host 与设备可能重叠，需使用真实时间线。"
+            }
+          ],
+          "commonErrors": [
+            "把 Python 返回时刻当作 GPU 工作完成。",
+            "假定 x@w 永远调用某个固定库或 kernel。",
+            "以 kernel 局部时间覆盖完整调用链性能。",
+            "在未同步时用 host timer 比较异步工作。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "X 矩阵乘 W 的五层调用链追踪",
+        "goal": "对固定形状的 x@w 画出 Python 到设备 kernel 的调用和时间线。",
+        "setup": [
+          "准备固定 M/K/N 的 PyTorch x@w 输入和参考输出。",
+          "CPU 路径可检查语义；GPU 路径记录设备、驱动和库版本。",
+          "记录 shape、dtype、stride、stream 与 profiler 配置。"
+        ],
+        "steps": [
+          "运行同一 x@w，并检查输出 shape、dtype 与数值。",
+          "使用 PyTorch profiler 捕获 Python/ATen/operator 事件。",
+          "若有 CUDA，记录 device kernel、stream 和 host launch 区间。",
+          "列出拷贝、同步、allocator 或编译等非计算区间。",
+          "改变 M/K/N 之一，观察后端路径是否变化。"
+        ],
+        "acceptance": [
+          "输出形状与 2×32×64×128 算例规则相符。",
+          "至少指出三个有证据的非计算时间源或明确说明未观察到。",
+          "对未能验证的后端选择不作臆测。"
+        ],
+        "limitations": "Profiler 会带来开销；调用路径属于特定版本和硬件，不能直接推广。"
+      },
+      "exercises": [
+        {
+          "question": "X=(4,8)、W=(8,16)，输出 shape 与按 2 FLOPs/FMA 计的工作量是多少？",
+          "answer": "输出 shape=(4,16)；FLOPs=2×4×8×16=1024。"
+        },
+        {
+          "question": "异步 GPU 调用返回很快，能否说明 kernel 只用了这段 host 时间？",
+          "answer": "不能。CPU 返回可能只表示工作已排队；需在正确 stream 上计时并等待设备完成，或用时间线测量。"
+        }
+      ]
+    },
+    {
+      "id": "15.4",
+      "title": "三段分发：前端 / 中端 / 后端",
+      "purpose": "区分算子语义选择、框架 dispatcher 与后端 kernel 选择，建立可定位的调试边界。",
+      "sections": [
+        {
+          "heading": "前端语义与中端 Dispatcher",
+          "paragraphs": [
+            "前端决定用户表达的操作及参数语义：比如矩阵乘、广播规则、dtype promotion、autograd 图和模块包装。它把高层调用映射到算子 schema，但 Python method、函数别名和 Module forward 之间可能有多层包装。调试时先记录最终被调用的 operator 和输入元数据，而不是只看模型代码的一行。",
+            "Dispatcher 根据设备类型及相关 DispatchKey 选择注册实现，可能经过 autograd、功能化、布局、后端或 fallback 路径。Key 集合与优先级是 PyTorch 内部实现细节，会随版本发展；应依据官方扩展文档和对应版本源码核实。一个 fallback 可能保持正确性却失去目标设备优化，因此“能够执行”不等于走了原生高性能实现。"
+          ],
+          "equations": [
+            {
+              "label": "分发路径的抽象函数",
+              "mathml": "<mrow><mi>implementation</mi><mo>=</mo><mi>dispatch</mi><mo>(</mo><mi>operator</mi><mo>,</mo><mi>DispatchKeySet</mi><mo>,</mo><mi>metadata</mi><mo>)</mo></mrow>",
+              "explanation": "抽象关系用于说明选择依赖；不是公开 API 签名或对内部固定顺序的承诺。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "元数据改变可能改变分发",
+              "given": "同一数学矩阵乘，输入 A 分别为 CPU FP32 与 CUDA FP16，shape 都是 (16,32)，B 的内维匹配。",
+              "steps": [
+                "两次调用的算子数学语义相似，但设备和 dtype 元数据不同。",
+                "Dispatcher/后端可选不同设备实现和精度路径。",
+                "因此不能由相同 Python 表达式断定使用相同实现。"
+              ],
+              "conclusion": "该推导指出选择因素，不声称任何指定版本的具体 kernel 名称。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c15-overview.svg",
+            "alt": "前端确定算子语义，中端依据 DispatchKey 与元数据分发，后端选择具体实现。",
+            "caption": "职责划分概念图；实际调用可能折叠、递归或经过多个 wrapper。"
+          }
+        },
+        {
+          "heading": "后端实现与 fallback 诊断",
+          "paragraphs": [
+            "后端选择可以落到 ATen/native kernel、厂商库、第三方扩展或设备专用实现。具体选择可能受 shape、stride、对齐、dtype、workspace、确定性要求和环境配置影响。性能诊断要检查实际调用和内核，不从注册表存在某实现就推断它必然被选中。",
+            "fallback 可能发生在设备操作不支持、布局不匹配、dispatch key 缺失或算子未实现时。症状可能是 CPU 往返、额外复制、慢路径或显式错误；需要通过 trace、设备位置、数据传输和 profiler 证据区分。扩展开发者应实现并测试目标路径，同时给出 meta/fake 与 autograd 行为，避免仅测试 eager forward。"
+          ],
+          "table": {
+            "caption": "三段分发问题定位",
+            "headers": ["层次", "关键问题", "证据入口"],
+            "rows": [
+              ["前端", "调用的语义与参数是什么？", "Python、schema、shape/dtype"],
+              ["中端", "为何选中该注册实现？", "DispatchKey、注册与日志"],
+              ["后端", "实际执行哪个 kernel/库？", "Profiler、trace、实现源码"],
+              ["fallback", "是否绕回通用或 CPU 路径？", "设备位置、拷贝和时间线"]
+            ]
+          },
+          "workedExamples": [
+            {
+              "title": "额外转换对小算子的影响",
+              "given": "目标 kernel 假设用 7 μs，fallback 前后布局转换各 5 μs，顺序串行。",
+              "steps": [
+                "总路径为 5+7+5=17 μs。",
+                "转换合计 10 μs，占比 10/17≈58.8%。",
+                "只看目标 kernel 会漏掉大部分路径成本。"
+              ],
+              "conclusion": "这是人为设定的诊断算例；实际转换与 kernel 时间须测量。"
+            }
+          ],
+          "commonErrors": [
+            "将 DispatchKeySet 的当前内部顺序视作永久 API。",
+            "只凭支持列表推断某条 kernel 路径已启用。",
+            "把 fallback 当正确但必然低效，未检查 trace。",
+            "忽略额外 layout copy 和 CPU fallback。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "PyTorch 算子的前端分发与后端证据",
+        "goal": "为一个 PyTorch 算子记录前端 schema、设备 dispatch 和实际后端执行证据。",
+        "setup": [
+          "选择 PyTorch 文档化算子并确认当前版本支持。",
+          "记录设备、shape、dtype、layout、autograd 状态和相关扩展。",
+          "准备 profiler 或其他官方诊断方式观察实际执行路径。"
+        ],
+        "steps": [
+          "从 Python 调用中确认目标 operator 与参数。",
+          "记录 Tensor 元数据和 autograd/compile 状态。",
+          "通过 profiler 或官方诊断方式观察 dispatch/后端事件。",
+          "检查是否有 fallback、转换、CPU 往返或多个 kernel。",
+          "改变设备或 stride 一个因素，验证路径变化。"
+        ],
+        "acceptance": [
+          "结论由实际 trace 或版本源码支持。",
+          "不声称 dispatcher 内部序列为稳定接口。",
+          "正确性和执行路径分别验证。"
+        ],
+        "limitations": "内部注册和 kernel 选择会随版本变化；一个环境的路径不证明另一设备的路径。"
+      },
+      "exercises": [
+        {
+          "question": "相同 Python 语句分别在 CPU FP32 和 GPU FP16 上执行，为何不能推断相同 kernel？",
+          "answer": "设备、dtype、DispatchKey 和后端库条件均不同，前中后端可以选择不同实现；需实际追踪。"
+        },
+        {
+          "question": "目标 kernel 8 μs，前后转换各 3 μs，顺序总时间和转换占比是多少？",
+          "answer": "总时间 3+8+3=14 μs；转换共 6/14≈42.9%。"
+        }
+      ]
+    },
+    {
+      "id": "15.5",
+      "title": "三种执行模式：eager / CUDA Graph / compile",
+      "purpose": "比较 eager 提交、CUDA Graph 重放和 torch.compile 捕获/编译的执行边界及适用条件。",
+      "sections": [
+        {
+          "heading": "Eager 与 CUDA Graph",
+          "paragraphs": [
+            "Eager 模式按 Python 控制流逐次调用算子，便于动态行为和调试，但频繁 host dispatch/launch 对细粒度 workload 有成本。CUDA Graph 将符合捕获条件的一段 GPU 工作记录为图并重复重放，以减少重复提交开销；它要求稳定的内存地址/生命周期、捕获兼容操作和正确的 stream 依赖。具体限制与 PyTorch/CUDA 版本相关，应查当前文档。",
+            "Graph replay 不会自动减少 kernel 数或改善 kernel 本身，动态 shape、数据依赖和请求批次变化可能需要多图、更新输入或回退路径。图中工作仍需真实执行，且捕获、预热、图池和内存占用也有成本。比较时将 capture/setup 与 steady replay 分开，验证输出、随机数和输入缓冲更新。"
+          ],
+          "equations": [
+            {
+              "label": "重复执行的 eager/graph 成本模型",
+              "mathml": "<mrow><msub><mi>T</mi><mi>eager</mi></msub><mo>=</mo><mi>n</mi><mo>(</mo><msub><mi>T</mi><mi>host</mi></msub><mo>+</mo><msub><mi>T</mi><mi>device</mi></msub><mo>)</mo><mo>,</mo><msub><mi>T</mi><mi>graph</mi></msub><mo>=</mo><msub><mi>T</mi><mi>capture</mi></msub><mo>+</mo><mi>n</mi><mo>(</mo><msub><mi>T</mi><mi>replay</mi></msub><mo>+</mo><msub><mi>T</mi><mi>device</mi></msub><mo>)</mo></mrow>",
+              "explanation": "简化模型假设每次 device 工作相同且无额外更新成本；capture/amortization 是否有利取决于重复次数与动态性。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "Graph 捕获的摊销次数",
+              "given": "仅作模型演示：capture 100 μs；eager 每次 host 成本 10 μs，graph replay host 成本 2 μs；设备工作相同，暂忽略更新开销。",
+              "steps": [
+                "每次重放节省 10−2=8 μs。",
+                "break-even 重复次数需满足 n×8≥100。",
+                "n≥12.5，因此至少 13 次重放才覆盖捕获成本。"
+              ],
+              "conclusion": "此处为假设参数的模型计算；实际 capture 和提交成本需目标应用实测。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c15-overview.svg",
+            "alt": "Eager 逐次提交、CUDA Graph capture 后 replay、compile 前端图转换与生成执行路径的对照。",
+            "caption": "概念流程图；torch.compile 可能生成多种图和回退路径，不代表固定代码生成形态。"
+          }
+        },
+        {
+          "heading": "torch.compile 与性能验证",
+          "paragraphs": [
+            "torch.compile 可通过 TorchDynamo 捕获 Python 层图，并由后续编译/后端对图做优化；图中无法捕获或有 guard 失效时可能发生 graph break 或重新编译。动态 shape、Python side effect、自定义算子和数据相关控制流会影响捕获。具体 backend、mode 和支持范围须按当前 PyTorch 文档说明，不假设每段都编译成单一 fused kernel。",
+            "编译首次运行包含 tracing/compile 开销，后续稳态才适合衡量重用；shape 变化可能引发额外编译或回退。应分别记录 cold start、warm steady state、编译次数、graph break、正确性和端到端延迟。CUDA Graph 与 torch.compile 可组合也可独立使用，组合后的收益和限制要在实际配置验证。"
+          ],
+          "table": {
+            "caption": "执行模式的观察重点",
+            "headers": ["模式", "主要目标", "需分开计量"],
+            "rows": [
+              ["Eager", "灵活直接执行", "Python/dispatch 与设备工作"],
+              ["CUDA Graph", "降低重复提交开销", "capture、replay、buffer 更新"],
+              ["torch.compile", "图捕获/编译优化", "compile、steady state、graph break"],
+              ["组合路径", "按实际配置优化执行", "所有 setup、重编译和回退成本"]
+            ]
+          },
+          "workedExamples": [
+            {
+              "title": "冷启动与稳态均值不能混为一项",
+              "given": "首次 compile/run 用时 500 ms，后续 100 次每次 4 ms，暂不计其他成本。",
+              "steps": [
+                "稳态执行总时间为 100×4=400 ms。",
+                "包含首次执行的累计时间为 500+400=900 ms。",
+                "若只报告稳态 4 ms/次，需明确 compile 不包含在服务生命周期内或已摊销。"
+              ],
+              "conclusion": "生产服务是否需要计入 compile 成本取决于进程生命周期、缓存和弹性扩缩容方式。"
+            }
+          ],
+          "commonErrors": [
+            "将 CUDA Graph 当作自动 kernel fusion。",
+            "把 compile 首次运行和稳态时间混在同一均值。",
+            "忽略 shape guard、graph break 和重新编译。",
+            "比较执行模式时未确认输入缓冲更新与输出正确性。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "Eager、CUDA Graph 与 Compile 冷启动稳态比较",
+        "goal": "用同一固定工作负载比较 eager、可用 CUDA Graph 和 torch.compile 的冷启动与稳态路径。",
+        "setup": [
+          "依照 PyTorch 官方文档确认可用的 Graph/compile 路径。",
+          "记录 PyTorch/CUDA 版本、设备、shape 和 compile backend。",
+          "明确 graph capture 条件、输入缓冲生命周期及计时边界。"
+        ],
+        "steps": [
+          "建立 eager 参考并验证输出与梯度（若适用）。",
+          "分别记录编译/捕获首次运行时间和稳态重复时间。",
+          "对 CUDA Graph 更新输入缓冲并检查每次输出。",
+          "对 torch.compile 观察 graph break、重编译和 shape 变化。",
+          "用 profiler 画出 kernel/launch 时间线并与端到端测量对比。"
+        ],
+        "acceptance": [
+          "冷启动和稳态数据分别报告。",
+          "三种模式使用等价输入、数值门槛和同步边界。",
+          "未支持的操作或回退明确标出，不宣称无 graph break。"
+        ],
+        "limitations": "编译与图捕获能力依 PyTorch、CUDA、模型和硬件变化；单一静态 shape 不代表动态服务行为。"
+      },
+      "exercises": [
+        {
+          "question": "假设 capture 成本 80 μs、每次 eager host 省下的 graph replay 开销为 5 μs，至少多少次 replay 才覆盖 capture？",
+          "answer": "需 n×5≥80，n≥16；16 次达到 break-even。忽略输入更新与其他成本。"
+        },
+        {
+          "question": "torch.compile 首次执行慢、后续快，性能报告应如何呈现？",
+          "answer": "分开报告 tracing/compile/cold-start 和稳态重复执行时间，并说明服务是否重用编译缓存、是否发生 graph break 或重新编译。"
+        }
+      ]
+    }
+  ],
+  "chapterProject": {
+    "title": "综合项目：绘制一次 forward 的 kernel 时间线",
+    "deliverables": [
+      "选择一个可复现 nn.Module，记录 Tensor shape、dtype、device、size、stride 和 memory format。",
+      "画出 Python/前端、中端 Dispatcher、后端实现、runtime 与 kernel 的调用关系。",
+      "提供 eager 及可选 CUDA Graph/torch.compile 的正确性、cold-start 和 steady-state 数据。",
+      "用时间线指出至少三个有证据的非计算时间来源，例如 Python/launch、拷贝、同步、allocator 或编译。",
+      "将模型/kernel 实测与基于工作量的估算分开，并注明适用版本和硬件。"
+    ],
+    "rubric": [
+      ["张量布局", "20%", "size/stride/storage 解释正确。"],
+      ["调用链", "25%", "分层选择有 trace 或文档证据。"],
+      ["执行模式", "20%", "冷启动、稳态和同步边界清晰。"],
+      ["时间线归因", "25%", "至少三个非计算来源有证据。"],
+      ["结论边界", "10%", "不把单版本或 CPU 观察推广为所有设备行为。"]
+    ]
+  },
+  "references": [
+    {
+      "title": "PyTorch Tensor documentation",
+      "url": "https://pytorch.org/docs/stable/tensors.html",
+      "use": "Tensor size、stride、view 和布局等公开接口概念。"
+    },
+    {
+      "title": "PyTorch Memory Format Tutorial",
+      "url": "https://pytorch.org/tutorials/intermediate/memory_format_tutorial.html",
+      "use": "channels_last memory format 的使用与迁移说明。"
+    },
+    {
+      "title": "PyTorch Dispatcher documentation",
+      "url": "https://docs.pytorch.org/tutorials/advanced/dispatcher.html",
+      "use": "算子注册与 dispatcher 的扩展开发背景；具体内部实现按版本核实。"
+    },
+    {
+      "title": "PyTorch CUDA Graphs",
+      "url": "https://pytorch.org/docs/stable/notes/cuda.html#cuda-graphs",
+      "use": "CUDA Graph 捕获和重放注意事项。"
+    },
+    {
+      "title": "PyTorch torch.compile documentation",
+      "url": "https://pytorch.org/docs/stable/generated/torch.compile.html",
+      "use": "torch.compile 公开参数与行为说明；捕获范围和 backend 能力依版本。"
+    },
+    {
+      "title": "PyTorch Profiler documentation",
+      "url": "https://pytorch.org/docs/stable/profiler.html",
+      "use": "采集 Python、operator 与设备 trace 的官方说明。"
+    }
+  ],
+  "editorialNote": "正文提供的是调用链分析方法，不对某个 PyTorch 版本中的具体 dispatch 顺序或 kernel 选择作永久承诺。性能示例均为算术演示；目标环境应使用 trace、文档和实测验证。"
+}

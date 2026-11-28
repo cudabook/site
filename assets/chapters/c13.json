@@ -1,0 +1,609 @@
+{
+  "schemaVersion": 1,
+  "chapterId": "c13",
+  "title": "并行与通信",
+  "subtitle": "按模型并行切分推导字节、理解 collective 合同，并以真实拓扑和测量验证通信成本。",
+  "estimatedStudyHours": 8,
+  "readingGuide": "先记下每个 rank 持有的张量形状、元素 dtype、通信参与者和输出所有权，再计算通信字节。区分 collective 的语义与具体实现算法。延迟/带宽模型只用于建立假设，最终结论必须由目标设备上的多次测量和时间线支持。",
+  "outcomes": [
+    "解释 AllReduce、ReduceScatter、AllGather、Broadcast 和 AllToAll 的数据语义。",
+    "在明确的 TP/PP/DP/EP 假设下推导每 rank 与集群的通信量。",
+    "分析切分、同步依赖和握手如何影响通信重叠。",
+    "区分节点内 scale-up 与节点间 scale-out 的链路和拓扑代价。",
+    "设计 2–8 卡集体通信实测，报告消息大小、拓扑、进程映射与统计分布。"
+  ],
+  "prerequisites": [
+    "熟悉张量形状、矩阵乘和基本网络带宽单位。",
+    "理解 rank、GPU、节点和模型副本之间的区别。",
+    "实验需要多 GPU 环境；无多卡时可推导字节和执行模拟，但不得称为通信实测。"
+  ],
+  "resources": [
+    {
+      "label": "下载：AllReduce 两类理想通信模型",
+      "path": "assets/chapters/c05/collective_cost_model.py",
+      "description": "按模型参数对比 ring reduce-scatter/all-gather 与二次幂 rank 的 full-buffer recursive doubling；结果仅为可复算估算，不代表 NCCL 或互联设备实测。"
+    }
+  ],
+  "roadmap": [
+    ["1 · 语义", "按输入输出契约区分 collective。"],
+    ["2 · 计量", "明确发送、接收、聚合和复制的字节口径。"],
+    ["3 · 并行", "按 TP/PP/DP/EP 拆分激活或梯度。"],
+    ["4 · 重叠", "核查依赖、分块与事件握手。"],
+    ["5 · 测量", "在真实 rank 映射和拓扑下采集多轮数据。"]
+  ],
+  "notation": [
+    ["P", "参与某 collective 的 rank 数；不得默认等于节点数或 GPU 数。"],
+    ["S", "一个 rank 输入张量的逻辑字节数。"],
+    ["b", "每元素字节数，按发送张量 dtype 计算。"],
+    ["α, β", "简化延迟/带宽模型中的启动延迟和每 byte 传输成本参数。"],
+    ["h", "pipeline stage 数；每个 stage 是否一个 rank 需声明。"]
+  ],
+  "sections": [
+    {
+      "id": "13.1",
+      "title": "集合通信原语与 NCCL 语义",
+      "purpose": "从 collective 输入输出所有权理解 rank 间交换，而非从函数名称推测通信成本。",
+      "sections": [
+        {
+          "heading": "常用 collective 的语义合同",
+          "paragraphs": [
+            "AllReduce 将各 rank 对应元素做指定归约，并使结果在所有参与 rank 可用；ReduceScatter 先归约再把结果分片给 rank；AllGather 把各 rank 的分片拼接并让所有 rank 获得完整结果。Broadcast 从指定 root 复制数据，AllToAll 则按分片规则将各 rank 的数据块发送给所有目标 rank。输入 shape、分片次序、归约算子和结果 dtype 都是语义的一部分。",
+            "NCCL 提供 GPU 集体通信原语，实际算法会根据消息、拓扑、协议和软件版本选择。公开 API 的语义可从 NCCL 官方文档核对，但不能仅凭原语名假设采用 ring、树或特定链路。对异步调用还要关注 stream 顺序、完成同步和缓冲区生命周期；调用返回并不等于 CPU 已观察到 GPU 工作完成。"
+          ],
+          "equations": [
+            {
+              "label": "Ring AllReduce 的理想化每 rank 发送量",
+              "mathml": "<mrow><msub><mi>V</mi><mi>send</mi></msub><mo>≈</mo><mn>2</mn><mfrac><mrow><mi>P</mi><mo>−</mo><mn>1</mn></mrow><mi>P</mi></mfrac><mi>S</mi></mrow>",
+              "explanation": "这是以 reduce-scatter + all-gather 实现 ring 的每 rank 发送量近似，不表示 NCCL 一定选用 ring，也不含协议和重传等开销。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "8-rank 理想 ring 发送字节",
+              "given": "P=8，AllReduce 张量 S=16 MiB；套用 ring 近似，每 rank 发送字节为 2(P−1)S/P。",
+              "steps": [
+                "比例因子为 2×7/8=1.75。",
+                "每 rank 发送量约 1.75×16=28 MiB。",
+                "此值不是全系统总链路字节，也不是特定 NCCL 运行的实测计数。"
+              ],
+              "conclusion": "若要算总发送量，可在该简化模型下再乘 8 rank 得 224 MiB，但物理链路流量仍依算法和拓扑定义。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c13-overview.svg",
+            "alt": "多 rank 张量分片经 ReduceScatter、AllGather 与 AllToAll 等不同集合通信流动。",
+            "caption": "集体语义示意；未承诺 NCCL 的内部算法或拓扑映射。"
+          },
+          "table": {
+            "caption": "Collective 的逻辑结果",
+            "headers": ["操作", "输入分布", "输出分布"],
+            "rows": [
+              ["AllReduce", "每 rank 有对应完整值", "归约后每 rank 得完整结果"],
+              ["ReduceScatter", "每 rank 有待归约完整值", "归约结果按 rank 分片"],
+              ["AllGather", "每 rank 有一个分片", "每 rank 得拼接完整数据"],
+              ["AllToAll", "每 rank 有发往各 rank 的分块", "每 rank 收到各源发来的对应分块"]
+            ]
+          }
+        },
+        {
+          "heading": "计时与正确性边界",
+          "paragraphs": [
+            "集体通信的时间依消息大小、参与 rank、协议、拓扑、进程绑定、并发负载和 GPU 时钟状态变化。对 GPU collective 计时需要在同一执行 stream 或使用支持的事件边界，并在读取结果前保证完成；host wall-clock 的 enqueue 时间可能小于设备执行时间。warmup 和重复轮次要覆盖实际消息区间。",
+            "正确性检查既要比较数值结果，也要核实 rank 顺序和分片布局。浮点 AllReduce 的归约顺序可能随实现变化，故允许误差应明确；整数或逐位语义则需按操作定义。对 collective 超时，先确认所有 rank 的调用次序、shape/dtype 一致、设备可见性与进程映射，不要把死锁误判成链路慢。"
+          ],
+          "equations": [
+            {
+              "label": "简化 α-β 消息模型",
+              "mathml": "<mrow><mi>T</mi><mo>≈</mo><mi>α</mi><mi>n</mi><mo>+</mo><mi>β</mi><mi>V</mi></mrow>",
+              "explanation": "n 为阶段或启动次数，V 为定义口径下字节量；该模型省略拓扑、并发、协议切换和争用，不是精确 NCCL 性能模型。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "单位检查 α-β 模型",
+              "given": "仅作模型演示：α=5 μs/step，n=4，β=1 μs/KiB，V=1024 KiB。",
+              "steps": [
+                "启动项为 5×4=20 μs。",
+                "带宽项为 1×1024=1024 μs。",
+                "模型估计总计 1044 μs。"
+              ],
+              "conclusion": "这些是题设示例参数，不代表 NCCL 或任何设备基准；实测需验证模型参数和算法阶段数。"
+            }
+          ],
+          "commonErrors": [
+            "把 collective 的逻辑输入大小当作每 rank 的物理发送量。",
+            "假定 NCCL 对所有消息都使用同一算法。",
+            "只计时 host enqueue，不等待 GPU 工作完成。",
+            "把异步调用返回时间当成 collective 完成时间。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "NCCL Collective 语义与单机测量",
+        "goal": "在可用多 GPU 上测一个小型 AllReduce 或 AllGather，并把语义与计时边界写清。",
+        "setup": [
+          "准备与设备匹配的 PyTorch/NCCL 环境。",
+          "记录 GPU、驱动、NCCL 版本、rank 映射和启动命令。",
+          "无多卡时只做静态推导，不标记为通信实测。"
+        ],
+        "steps": [
+          "选定 collective、dtype、每 rank shape 和参与进程数。",
+          "先用可手算的 rank 常量验证输出语义。",
+          "加入 warmup，使用设备完成边界计时并重复采样。",
+          "记录每 rank 输入字节和使用的字节统计定义。",
+          "在小/大消息上分别报告分布，不推断未测试算法。"
+        ],
+        "acceptance": [
+          "所有 rank 完成且结果满足预设数值容差。",
+          "进程数、rank 顺序和消息大小可复现。",
+          "计时等待通信完成，host enqueue 与设备执行不混淆。"
+        ],
+        "limitations": "单机结果不能代表跨节点性能；不同版本和拓扑可能改变算法选择。"
+      },
+      "exercises": [
+        {
+          "question": "P=4 时，ReduceScatter 的输出相较每 rank 完整输入通常如何分布？",
+          "answer": "归约完成后，结果被分成与参与 rank 对应的片段，每个 rank 获得其分片；具体分片顺序依调用约定。"
+        },
+        {
+          "question": "按 ring AllReduce 近似，P=4、S=8 MiB 时每 rank 发送量是多少？",
+          "answer": "2×(4−1)/4×8=12 MiB/rank。该值是 ring 模型估算，不表示实际 collective 采用 ring。"
+        }
+      ]
+    },
+    {
+      "id": "13.2",
+      "title": "TP / PP / DP / EP 的通信量推导",
+      "purpose": "对不同并行切分写出张量和消息的来源，明确通信是每 rank 还是全系统口径。",
+      "sections": [
+        {
+          "heading": "Tensor/ pipeline parallel 的数据交换",
+          "paragraphs": [
+            "Tensor Parallel 将层内矩阵或激活切分到多个 rank。按具体列并行/行并行布局，局部 GEMM 后可能需要 AllReduce、ReduceScatter 或 AllGather；通信张量形状由 batch、序列长度、隐藏维及分片方向决定。不能仅说“TP 每层一次 AllReduce”，因为融合、序列并行和层结构会改变实际 collective。",
+            "Pipeline Parallel 把层分配到 stage，前向边界发送激活，反向传播发送梯度。每条边的逻辑数据量约由 microbatch token 数、隐藏宽度和 dtype 字节数决定；microbatch 数量影响启动次数和 bubble，但是否重叠取决于调度与通信实现。Stage 数不一定等于 GPU 数，需分别说明。"
+          ],
+          "equations": [
+            {
+              "label": "PP 单次边界激活字节",
+              "mathml": "<mrow><mi>S</mi><mo>=</mo><mi>B</mi><mi>L</mi><mi>H</mi><mi>b</mi></mrow>",
+              "explanation": "B 为该次传输的 batch/microbatch token 行数，L 为序列维（若未并入 B），H 为 hidden size，b 为每元素字节；只适用于不额外压缩或 padding 的激活。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "pipeline 边界激活量",
+              "given": "单个 microbatch 有 4×128 个 token，hidden size 4096，激活为 FP16（2 bytes/元素）。",
+              "steps": [
+                "元素数为 4×128×4096=2,097,152。",
+                "单次边界载荷为 2,097,152×2=4,194,304 bytes。",
+                "即 4 MiB；双向反向梯度另行计算，且不包括协议开销。"
+              ],
+              "conclusion": "该数字是该边界一次逻辑激活载荷，不是网络物理传输的实测量。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c13-overview.svg",
+            "alt": "TP rank 在层内交换部分结果，PP stage 在层边界传递激活与梯度。",
+            "caption": "并行切分示意；collective 类型和次数依模型实现而异。"
+          }
+        },
+        {
+          "heading": "Data/ expert parallel 的数据交换",
+          "paragraphs": [
+            "Data Parallel 每个副本处理不同样本，反向后对梯度同步或归约；若梯度张量大小为 G，经典同步逻辑与参数分片/优化器策略相关。ZeRO 等分片改变梯度、参数和优化器状态的通信时点与字节口径，不能将普通 DP 估算直接套用。累积多个 microbatch 后再同步也会改变通信频率，须将其与单步字节量分开统计。",
+            "Expert Parallel 将专家放置到不同 rank，token dispatch 与 combine 形成 AllToAll 类交换。每 rank 的发送量取决于路由到远端的 assignment 数，而不是所有 T·k 都必然跨网；若假设均匀映射且 rank 与专家映射已知，可算一个理想期望值，但真实路由偏斜会造成 rank-level 不均。必须说明 token activation dtype、hidden size、top-k、同 rank 路由和 packing。"
+          ],
+          "equations": [
+            {
+              "label": "EP 远端逻辑激活发送字节",
+              "mathml": "<mrow><msub><mi>S</mi><mi>remote</mi></msub><mo>=</mo><msub><mi>N</mi><mi>remote</mi></msub><mi>H</mi><mi>b</mi></mrow>",
+              "explanation": "Nremote 是该 rank 发往其他 rank 的 assignment 数；不包括本地专家、索引、权重、padding 和协议字节。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "EP 远端消息估算",
+              "given": "某 rank 有 256 个远端 assignment，hidden size 2048，激活 FP16，每元素 2 bytes。",
+              "steps": [
+                "每行激活为 2048×2=4096 bytes。",
+                "远端逻辑载荷为 256×4096=1,048,576 bytes。",
+                "即 1 MiB，不包括本地路由和索引/collective 开销。"
+              ],
+              "conclusion": "真实链路流量还取决于目的 rank、分块、聚合协议和路由分布。"
+            }
+          ],
+          "table": {
+            "caption": "并行方式的常见通信对象",
+            "headers": ["方式", "通信对象", "需固定的假设"],
+            "rows": [
+              ["TP", "局部层结果或激活", "切分方向、序列维、collective 数"],
+              ["PP", "stage 边界激活/梯度", "microbatch、stage 映射"],
+              ["DP", "梯度或参数分片", "同步策略、优化器分片"],
+              ["EP", "token 激活及路由元数据", "专家到 rank 映射、远端比例"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "TP PP DP EP 通信字节推导",
+        "goal": "为一个假设 Transformer 层分别推导 TP、PP、DP 和 EP 的逻辑通信字节。",
+        "setup": [
+          "准备纸笔或表格，选择一个明确的 Transformer 层。",
+          "列出 rank 数、张量 shape、dtype 和切分方式。",
+          "逐项标注 collective 参与者以及每 rank 数据所有权。",
+          "对 TP 中确有 AllReduce 的步骤，可运行 assets/chapters/c05/collective_cost_model.py 作模型对照；非二次幂 rank 不适用 recursive-doubling 行。"
+        ],
+        "steps": [
+          "为 TP 画出输入/输出张量的局部切片。",
+          "计算 PP 单个边界激活和梯度字节。",
+          "声明 DP 是完整梯度同步还是分片优化器方案。",
+          "给 EP 指定专家映射并区分本地与远端 assignment。",
+          "将每 rank 发送、接收与全系统总量分列。",
+          "仅对符合假设的 AllReduce 消息比较脚本中的理想通信模型；保留链路/协议差异，不将输出当成实际 NCCL 结果。"
+        ],
+        "acceptance": [
+          "每个字节数都可由 shape×dtype 复算。",
+          "rank 数不被误当作节点数或 stage 数。",
+          "模型估算与实测链路字节分开陈述。"
+        ],
+        "limitations": "纯推导不能给出真实 collective 选型、协议开销或网络争用。"
+      },
+      "exercises": [
+        {
+          "question": "一个 PP microbatch 有 2×64 个 token、hidden=1024、FP16，单次边界逻辑载荷是多少？",
+          "answer": "2×64×1024×2=262,144 bytes，即 256 KiB。"
+        },
+        {
+          "question": "EP rank 发出 100 行远端激活，hidden=512、每元素 4 bytes，逻辑载荷多少？",
+          "answer": "100×512×4=204,800 bytes，不含路由索引、padding 和协议开销。"
+        }
+      ]
+    },
+    {
+      "id": "13.3",
+      "title": "通信重叠：切分与握手",
+      "purpose": "理解通信与计算如何通过数据切分和依赖握手重叠，并测出真实关键路径。",
+      "sections": [
+        {
+          "heading": "从依赖图建立流水",
+          "paragraphs": [
+            "若计算块 j 只依赖通信块 j，通信与计算可按块流水；若计算必须等待完整 AllGather 或归约，分块可能无法改变依赖。生产、消费、缓冲复用应由明确事件顺序连接。所有 rank 还必须以兼容顺序调用 collective，否则可能挂起或产生错误。",
+            "把通信分成更多小块能更早启动计算，但增加启动、握手和调度成本；块太大则首块等待长。不同 rank 的块进度和计算负载可能不均，最慢 rank 决定 collective 进展。分析时间线时要分别标注计算、通信、等待和空闲，不能只看 API 调用序列。"
+          ],
+          "equations": [
+            {
+              "label": "等长分块流水的理想时长",
+              "mathml": "<mrow><mi>T</mi><mo>≈</mo><msub><mi>T</mi><mi>comm</mi></msub><mo>+</mo><msub><mi>T</mi><mi>comp</mi></msub><mo>−</mo><mo>(</mo><mi>m</mi><mo>−</mo><mn>1</mn><mo>)</mo><mi>min</mi><mo>(</mo><mi>c</mi><mo>,</mo><mi>g</mi><mo>)</mo></mrow>",
+              "explanation": "m 个等长块，c/g 分别为单块通信/计算时间；假设连续流水、无竞争和依赖停顿，真实时间应实测。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "四块理想流水示例",
+              "given": "m=4，每块通信 2 ms、计算 3 ms；忽略争用和起止额外开销。",
+              "steps": [
+                "总通信时间 8 ms，总计算时间 12 ms。",
+                "理想重叠项为 (4−1)×min(2,3)=6 ms。",
+                "模型总时长约 8+12−6=14 ms。"
+              ],
+              "conclusion": "14 ms 是该简化流水模型的估算，不能替代多 rank 设备计时。"
+            }
+          ]
+        },
+        {
+          "heading": "握手、同步与安全复用",
+          "paragraphs": [
+            "握手是生产者和消费者对某个块状态的约定，不只是线程屏障。GPU stream/event、通信完成通知和 host 同步的语义各不相同；应依 PyTorch 与 NCCL 文档核实具体操作的顺序与生命周期。一个缓冲标记需绑定其 generation/迭代，避免旧事件被误认为新块完成。",
+            "调试时可先关闭重叠得到确定性串行基线，再逐步异步化。对每块放置唯一序号或哨兵，检查发送、接收、计算和最终输出；通过后再测性能。若重叠降低总时间却改变了结果，应先判为正确性失败，不应用性能收益抵消。数据竞争和顺序错配通常只在不同 rank 进度不一致时显现，因此应重复运行并覆盖不同消息长度。"
+          ],
+          "table": {
+            "caption": "重叠流水的必要合同",
+            "headers": ["条件", "需验证", "不满足时的风险"],
+            "rows": [
+              ["数据依赖", "块级可独立计算", "过早消费或无重叠"],
+              ["完成通知", "发送/计算完成事件有效", "读未完成数据"],
+              ["缓冲生命周期", "重用前消费已结束", "数据竞争"],
+              ["collective 顺序", "所有 rank 顺序一致", "挂起或错配"]
+            ]
+          },
+          "workedExamples": [
+            {
+              "title": "流水收益的 Amdahl 上限",
+              "given": "原串行步骤通信 6 ms、计算 4 ms，假设通信完全被计算覆盖的最大理想重叠。",
+              "steps": [
+                "串行总时长 10 ms。",
+                "完全重叠的理想时长 max(6,4)=6 ms。",
+                "理想加速比为 10/6≈1.67。"
+              ],
+              "conclusion": "任何同步、启动或资源争用都会降低该上限；需由目标 workload 实测。"
+            }
+          ],
+          "commonErrors": [
+            "所有 rank 的 collective 顺序不一致。",
+            "将 host event 记录时间当成设备工作完成。",
+            "复用缓冲区但未等待消费事件。",
+            "只测独立阶段并假设并发性能等于 max。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "分块通信与计算重叠验证",
+        "goal": "对一个分块通信计算流水建立串行基线、并发路径和正确性检查。",
+        "setup": [
+          "多卡环境使用文档支持的 framework 与 collective。",
+          "仅有单卡时准备依赖模拟，并标明不是通信实测。",
+          "定义块形状、缓冲生命周期和 rank 调用顺序。"
+        ],
+        "steps": [
+          "将张量划分为等长块并计算每块输入输出。",
+          "运行串行通信-计算基线，保存完整结果。",
+          "按文档支持的 stream/event 顺序安排流水。",
+          "检查每 rank collective 次序和 buffer generation。",
+          "记录时间线重叠、总时间和数值差异。"
+        ],
+        "acceptance": [
+          "串行和流水输出满足同一容差。",
+          "每个缓冲复用前都有明确完成依赖。",
+          "并发收益报告来自目标设备完成时间而非 host enqueue。"
+        ],
+        "limitations": "不同 collective、协议和 GPU/网络拓扑的重叠能力不同；示例不可直接外推。"
+      },
+      "exercises": [
+        {
+          "question": "通信耗时 5 ms、计算 7 ms，在无争用完全重叠假设下至少需要多久？",
+          "answer": "理想时长 max(5,7)=7 ms。"
+        },
+        {
+          "question": "双缓冲中某缓冲上次计算尚未完成，下一次 DMA/通信即将写入该缓冲，正确做法是什么？",
+          "answer": "先等待对应计算完成事件，再复用；否则写入可能覆盖仍被计算读取的数据。"
+        }
+      ]
+    },
+    {
+      "id": "13.4",
+      "title": "超节点：scale-up 与 scale-out 的代价差异",
+      "purpose": "按互连域、拓扑和消息规模比较节点内扩展与跨节点扩展，避免只看标称带宽。",
+      "sections": [
+        {
+          "heading": "本地互连和节点间网络",
+          "paragraphs": [
+            "Scale-up 通常指在单个节点或紧耦合域内增加加速器，通信可能经过专用 GPU 互连或 PCIe 路径；scale-out 则跨节点经过 NIC、交换网络和协议栈。具体带宽、拓扑、GPU-GPU 直连能力与路由必须依据机器实际配置测量，不能把设备产品页的峰值当作每 rank 有效带宽。",
+            "层级拓扑导致通信成本不均：同机 GPU pair、跨交换机 pair、跨机架 pair 可能不同。Collective 会在拓扑上分层或选择不同算法，但 rank placement 可能破坏理想局部性。报告需列节点内/外 rank 数、GPU 与 NIC 绑定、交换路径，以及并发通信背景。"
+          ],
+          "equations": [
+            {
+              "label": "带宽与有效传输时长近似",
+              "mathml": "<mrow><mi>T</mi><mo>≈</mo><mi>α</mi><mo>+</mo><mfrac><mi>V</mi><msub><mi>BW</mi><mi>effective</mi></msub></mfrac></mrow>",
+              "explanation": "BW_effective 必须来自匹配消息和拓扑的测量；公式忽略拥塞变化和多阶段集体通信。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "同一字节量在不同有效带宽假设下",
+              "given": "发送 256 MiB；仅作算术练习，假设路径 A 的有效带宽 32 GiB/s，路径 B 为 8 GiB/s，忽略延迟。",
+              "steps": [
+                "256 MiB=0.25 GiB。",
+                "路径 A 带宽项为 0.25/32 s≈7.81 ms。",
+                "路径 B 带宽项为 0.25/8 s=31.25 ms。"
+              ],
+              "conclusion": "带宽参数是示例假设而非硬件数据；真实通信还有启动、协议、分段和拥塞成本。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c13-overview.svg",
+            "alt": "节点内 GPU 互连构成 scale-up 域，多节点经 NIC 和交换网络连接为 scale-out 域。",
+            "caption": "层级拓扑概念图；不表示特定厂商或机器的物理配置。"
+          }
+        },
+        {
+          "heading": "分层通信与拓扑诊断",
+          "paragraphs": [
+            "分层 AllReduce 可以概念上先在节点内归约，再跨节点交换部分结果，随后在节点内分发；它利用局部带宽但增加步骤和实现条件。若节点内 GPU 数、NIC 数或 rank 映射不均，理论层次未必可有效落地。对小消息，额外启动成本可能压过字节节省；大消息则更受带宽和拥塞影响。",
+            "诊断 scale-out 瓶颈时，分别测单机 collective、跨机点对点和多节点 collective，并检查 GPU/NIC locality 与链路计数。NCCL tests 可提供特定配置的实验工具，但测试结果只对该软件、硬件、命令和拓扑有效。不要把一个节点对的结果视为整个超节点在满负载时的保证。"
+          ],
+          "table": {
+            "caption": "拓扑观察维度",
+            "headers": ["维度", "记录内容", "作用"],
+            "rows": [
+              ["GPU 互连", "节点内 GPU 路径与 NUMA", "解释本地 peer 差异"],
+              ["NIC 映射", "rank 到 NIC/GPU 亲和关系", "定位注入路径"],
+              ["交换层级", "节点、机架或域边界", "解释跨域尾延迟"],
+              ["并发负载", "同时通信任务和带宽占用", "区分空载与生产情况"]
+            ]
+          },
+          "workedExamples": [
+            {
+              "title": "分层模型的启动成本",
+              "given": "简化模型中单阶段延迟 4 μs、带宽项 20 μs；分层方案变为 3 阶段，各阶段带宽项合计 18 μs。",
+              "steps": [
+                "单阶段估算 4+20=24 μs。",
+                "分层估算启动项 3×4=12 μs，加带宽项 18 μs，总计 30 μs。",
+                "该示例说明多阶段即使减少字节项也可能变慢。"
+              ],
+              "conclusion": "参数仅为教学假设；实际算法有不同流水、层次和有效带宽。"
+            }
+          ],
+          "commonErrors": [
+            "将标称单链路带宽当作每个 rank 的独占有效带宽。",
+            "忽略 GPU 到 NIC 的亲和性。",
+            "用空载单节点测试代表跨节点高并发生产。",
+            "假设分层 collective 对所有消息规模都更优。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "Scale-up 与 Scale-out 拓扑路径盘点",
+        "goal": "绘制目标机器的 scale-up/scale-out 路径并规划分层消息测试。",
+        "setup": [
+          "查阅机器配置和 NCCL 文档，确认可用拓扑信息。",
+          "整理节点、GPU、NIC、rank 与互连域映射。",
+          "只使用已知事实，不访问或推断未提供的硬件数据。"
+        ],
+        "steps": [
+          "列出节点、GPU、NIC、rank 与可见互连关系。",
+          "选择相同 payload 的节点内和跨节点测试。",
+          "记录有效带宽、延迟分布及并发负载。",
+          "比较单阶段与实际 collective，但不假设内部算法。",
+          "注明拓扑变更、进程映射或版本升级后的重测需求。"
+        ],
+        "acceptance": [
+          "每条路径都有可追溯的设备和 rank 映射。",
+          "标称带宽、估算和实测数据分栏。",
+          "未测量的规模或负载明确标为未知。"
+        ],
+        "limitations": "不同集群拓扑和网络配置不可互相替代；测试环境的空载状态不代表线上争用。"
+      },
+      "exercises": [
+        {
+          "question": "若 128 MiB 在假设 16 GiB/s 有效带宽路径上传输，忽略启动时间需要多少秒？",
+          "answer": "128 MiB=0.125 GiB；0.125/16=0.0078125 s，即约 7.81 ms。"
+        },
+        {
+          "question": "为什么跨节点 AllReduce 不能只用 GPU 产品页的互连峰值推算？",
+          "answer": "路径可能包含 GPU-NIC、NIC、交换网络和协议阶段，带宽共享、rank 映射、消息大小、算法选择与争用都会影响有效吞吐；峰值不是端到端实测。"
+        }
+      ]
+    },
+    {
+      "id": "13.5",
+      "title": "单机 2–8 卡通信算子实测",
+      "purpose": "建立可复现的单机多卡通信基准，区分每 rank 带宽、总线字节和端到端应用时间。",
+      "sections": [
+        {
+          "heading": "基准边界和样本采集",
+          "paragraphs": [
+            "多卡 microbenchmark 应明确 rank 数、GPU 型号与编号、进程启动方式、消息大小、dtype、collective、warmup 和迭代数。不同消息大小可能触发不同协议或算法，故需扫描目标范围而不是只测一个点。进程和 GPU 绑定错误会让结果异常，却容易被误归因于通信库性能。",
+            "CUDA Event 可用于设备工作计时，但须确保事件记录和 collective 在正确 stream 上有序；host 计时则需明确是否包含启动与同步。重复运行报告中位数和分布，同时保留原始样本。测量中避免 GPU 被其他任务占用，或将争用记录为实验变量。"
+          ],
+          "equations": [
+            {
+              "label": "有效带宽的报告公式",
+              "mathml": "<mrow><msub><mi>BW</mi><mi>eff</mi></msub><mo>=</mo><mfrac><mi>V</mi><mi>T</mi></mfrac></mrow>",
+              "explanation": "V 必须明确是逻辑 payload、每 rank 发送字节还是模型约定的 bus bytes；不同定义不可混比。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "有效带宽算例与字节口径",
+              "given": "某测量假设的 payload V=64 MiB，设备完成时间 T=2 ms；只按 payload/T 定义。",
+              "steps": [
+                "64 MiB=67.108864 MB（十进制）。",
+                "T=0.002 s。",
+                "有效 payload 吞吐约 67.108864/0.002=33,554 MB/s，即 33.6 GB/s。"
+              ],
+              "conclusion": "此处数字是算例代入，不是测量结论；必须注明 bytes 是 payload 而非物理链路总线字节。"
+            }
+          ]
+        },
+        {
+          "heading": "从微基准回到模型并行",
+          "paragraphs": [
+            "Collective microbenchmark 不包括模型中的 pack/unpack、kernel 依赖、rank 不均、计算重叠与等待。把微基准带宽乘算得到的估时只是下界或模型候选，实际 layer 时间要用系统时间线和真实通信张量验证。针对 TP/EP，应使用代表性消息形状和同时发生的通信模式。",
+            "对 2–8 卡结果，检查不同 GPU pair、rank 顺序和进程布局。如果启用 GPU direct 或特定协议，按官方环境要求确认；不应把可能的传输路径当成既成事实。正式报告附脚本命令、环境变量、版本、设备拓扑、原始延迟和统计摘要，方便回归比较。"
+          ],
+          "table": {
+            "caption": "通信基准报告必填",
+            "headers": ["字段", "例子", "作用"],
+            "rows": [
+              ["操作", "AllReduce/AllToAll", "说明语义"],
+              ["消息口径", "每 rank payload bytes", "可复算带宽"],
+              ["环境", "GPU、驱动、NCCL、拓扑", "复现实验"],
+              ["统计", "样本数、P50/P99、warmup", "评估稳定性"],
+              ["并行负载", "单项或与计算并发", "解释重叠与争用"]
+            ]
+          },
+          "workedExamples": [
+            {
+              "title": "多次延迟样本的中位数",
+              "given": "五轮完成时间为 [11,9,10,15,10] μs，按升序统计。",
+              "steps": [
+                "排序为 [9,10,10,11,15] μs。",
+                "中间第 3 个样本为 10 μs。",
+                "最大值 15 μs 显示波动仍值得调查。"
+              ],
+              "conclusion": "五个样本仅用于演示中位数；正式基准需更多样本和明确异常值处理。"
+            }
+          ],
+          "commonErrors": [
+            "只报最高一次带宽，隐藏波动。",
+            "不同 rank 数使用不同字节口径。",
+            "未验证所有进程使用预期 GPU。",
+            "从单机 microbenchmark 推断应用 SLO。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "单机 2–8 卡 Collective 基准",
+        "goal": "运行或规划一个 2–8 GPU collective 基准，并输出可复算的测量记录。",
+        "setup": [
+          "准备对应 CUDA/NCCL 环境和 2–8 卡设备。",
+          "记录 rank/GPU 映射、collective、dtype 和消息规模。",
+          "无多卡时只编写参数表与手算，不宣称设备测量。"
+        ],
+        "steps": [
+          "记录设备、驱动、NCCL 版本、节点和 rank 映射。",
+          "选择至少两种消息大小及一种 collective。",
+          "执行 warmup 与足够重复轮次，保存每轮设备时间。",
+          "计算分位数和按明确字节定义的有效带宽。",
+          "与模型层消息形状对照，并说明不包含的算子与同步。"
+        ],
+        "acceptance": [
+          "结果包含完整配置和原始样本。",
+          "带宽公式中的 payload 与计时范围一致。",
+          "所有未验证的协议、拓扑或算法假设均显式标出。"
+        ],
+        "limitations": "单机基准不代表跨节点扩展；microbenchmark 不等于真实模型并行 layer 或服务表现。"
+      },
+      "exercises": [
+        {
+          "question": "payload 32 MiB 在 4 ms 完成，按 payload/T 的有效吞吐是多少 MiB/s？",
+          "answer": "32/0.004=8000 MiB/s。此值按 payload 口径，不代表总线物理带宽。"
+        },
+        {
+          "question": "延迟样本 [7,8,8,9,20] μs 的中位数是多少？",
+          "answer": "排序已是该顺序，第 3 个值为 8 μs；20 μs 的尾样本仍应报告而不应无说明删除。"
+        }
+      ]
+    }
+  ],
+  "chapterProject": {
+    "title": "综合项目：TP/EP 通信量推导与单机 collective 证据",
+    "deliverables": [
+      "明确 2–8 GPU 的 rank、节点和模型并行映射。",
+      "按 TP/PP/DP/EP 推导每 rank payload、发送/接收和总量。",
+      "在具备环境时提供 NCCL collective 原始延迟与拓扑记录；否则提交可复算推导并明确未实测。",
+      "时间线证明任何通信-计算重叠，并记录正确性和缓冲生命周期。",
+      "将模型估算、microbenchmark 与应用测量分开呈现。"
+    ],
+    "rubric": [
+      ["语义与单位", "25%", "collective/分片和字节口径明确。"],
+      ["假设透明", "20%", "rank、节点、dtype 与拓扑完整。"],
+      ["实验质量", "25%", "同步、样本、版本和原始数据充分。"],
+      ["重叠与归因", "20%", "时间线及依赖支持结论。"],
+      ["结论边界", "10%", "不把估算或单机结果伪装成集群承诺。"]
+    ]
+  },
+  "references": [
+    {
+      "title": "NVIDIA Collective Communication Library (NCCL) Documentation",
+      "url": "https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/",
+      "use": "NCCL collective API、环境变量和使用说明；依赖的行为以匹配版本为准。"
+    },
+    {
+      "title": "NCCL Tests repository",
+      "url": "https://github.com/NVIDIA/nccl-tests",
+      "use": "多 GPU/节点通信测试工具与基准实现；结果应附本机配置与命令。"
+    },
+    {
+      "title": "PyTorch Distributed documentation",
+      "url": "https://pytorch.org/docs/stable/distributed.html",
+      "use": "PyTorch 分布式进程组与 collective 接口语义。"
+    },
+    {
+      "title": "Sergeev and Balso, Horovod: fast and easy distributed deep learning in TensorFlow",
+      "url": "https://arxiv.org/abs/1802.05799",
+      "use": "分布式训练通信背景与 ring-allreduce 讨论。"
+    }
+  ],
+  "editorialNote": "通信量算例仅用于解释字节和模型假设。真实 NCCL 算法、有效带宽及跨节点行为必须在目标版本、rank 映射和拓扑上实测；本文未声称任何未执行的 GPU 基准。"
+}

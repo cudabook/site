@@ -474,11 +474,245 @@
     const validIds = new Set(D.chapters.map(c => c.id));
     return new Set(Array.isArray(saved) ? saved.filter(id => validIds.has(id)) : []);
   }
+  function renderChapterFigure(id, figure) {
+    const labels = figure.nodes;
+    const splitLabel = label => {
+      if (label.includes('|')) return label.split('|');
+      const chars = Array.from(label);
+      if (chars.length <= 14) return [label];
+      const midpoint = Math.ceil(chars.length / 2);
+      return [chars.slice(0, midpoint).join(''), chars.slice(midpoint).join('')];
+    };
+    let drawing;
+    if (figure.kind === 'roofline') {
+      drawing = `<path class="figure-axis" d="M110 28V210H880"/>
+        <path class="figure-curve" d="M150 190L540 58H840"/>
+        <text class="figure-label" x="195" y="160">带宽上界</text>
+        <text class="figure-label" x="685" y="46">计算峰值</text>
+        <circle class="figure-point" cx="420" cy="99" r="9"/>
+        <text class="figure-label" x="432" y="96">${esc(labels[1])}</text>
+        <text class="figure-small" x="114" y="20">性能</text>
+        <text class="figure-small" x="820" y="235">算术强度 →</text>
+        <text class="figure-small" x="120" y="229">低</text><text class="figure-small" x="837" y="229">高</text>`;
+    } else if (figure.kind === 'matrix') {
+      const matrix = (x, y, title, highlight) => `<text class="figure-label" x="${x + 42}" y="${y - 10}" text-anchor="middle">${esc(title)}</text>
+        ${Array.from({length: 16}, (_, i) => {
+          const cx = x + (i % 4) * 22, cy = y + Math.floor(i / 4) * 22;
+          return `<rect class="${highlight && i % 5 === 0 ? 'figure-cell active' : 'figure-cell'}" x="${cx}" y="${cy}" width="19" height="19" rx="3"/>`;
+        }).join('')}`;
+      drawing = `${matrix(100, 82, labels[0], false)}
+        <text class="figure-symbol" x="226" y="134">×</text>
+        ${matrix(278, 82, labels[1], false)}
+        <path class="figure-arrow" d="M390 132H500"/>
+        ${matrix(575, 82, labels[3], true)}
+        <text class="figure-label" x="490" y="174" text-anchor="middle">${esc(labels[2])}</text>`;
+    } else if (figure.kind === 'stack') {
+      const count = labels.length, boxHeight = Math.min(34, 178 / count);
+      drawing = labels.map((label, index) => {
+        const y = 22 + index * (boxHeight + 4);
+        const lines = splitLabel(label);
+        return `<rect class="figure-node layer-${index % 4}" x="230" y="${y}" width="500" height="${boxHeight}" rx="7"/>
+          <text class="figure-label" x="480" y="${y + boxHeight / 2 + (lines.length > 1 ? -2 : 5)}" text-anchor="middle">${lines.map((line, lineIndex) => `<tspan x="480" dy="${lineIndex ? 14 : 0}">${esc(line)}</tspan>`).join('')}</text>`;
+      }).join('');
+    } else {
+      const count = labels.length, boxWidth = Math.min(190, 820 / count);
+      const gap = (920 - count * boxWidth) / (count + 1);
+      drawing = labels.map((label, index) => {
+        const x = gap + index * (boxWidth + gap), y = figure.kind === 'timeline' ? 77 : 91;
+        const lines = splitLabel(label);
+        const center = x + boxWidth / 2;
+        const text = lines.map((line, lineIndex) => `<tspan x="${center}" dy="${lineIndex ? 16 : 0}">${esc(line)}</tspan>`).join('');
+        const arrow = index < count - 1
+          ? `<path class="figure-arrow" d="M${x + boxWidth + 3} 121H${x + boxWidth + gap - 5}"/>`
+          : '';
+        const timeline = figure.kind === 'timeline'
+          ? `<rect class="figure-track" x="${x}" y="168" width="${boxWidth}" height="12" rx="6"/><rect class="figure-bar" x="${x}" y="168" width="${boxWidth * (0.48 + 0.1 * (index % 3))}" height="12" rx="6"/>`
+          : '';
+        return `${arrow}<rect class="figure-node" x="${x}" y="${y}" width="${boxWidth}" height="60" rx="10"/>
+          <text class="figure-label" x="${center}" y="${y + (lines.length > 1 ? 24 : 36)}" text-anchor="middle">${text}</text>${timeline}`;
+      }).join('');
+    }
+    return `<figure class="chapter-figure" data-kind="${esc(figure.kind)}">
+      <svg viewBox="0 0 960 250" role="img" aria-labelledby="${id}-figure-title ${id}-figure-desc" xmlns="http://www.w3.org/2000/svg">
+        <title id="${id}-figure-title">${esc(figure.title)}</title>
+        <desc id="${id}-figure-desc">${esc(figure.alt)}</desc>
+        ${drawing}
+      </svg><figcaption><b>${esc(figure.title)}</b>${esc(figure.caption)}</figcaption>
+    </figure>`;
+  }
+  function renderChapterTable(table) {
+    return `<div class="chapter-table-wrap"><table class="chapter-table">
+      <caption>${esc(table.caption)}</caption>
+      <thead><tr>${table.headers.map(header => `<th scope="col">${esc(header)}</th>`).join('')}</tr></thead>
+      <tbody>${table.rows.map(row => `<tr>${row.map((cell, index) => `<${index ? 'td' : 'th'}${index ? '' : ' scope="row"'}>${esc(cell)}</${index ? 'td' : 'th'}>`).join('')}</tr>`).join('')}</tbody>
+    </table></div>`;
+  }
+  function renderTextbookMaterials(content, depth = 4) {
+    return `${(content.equations || []).map(equation => `<figure class="book-equation">
+      <figcaption>${esc(equation.label)}</figcaption>
+      <div class="equation-math"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block">${equation.mathml}</math></div>
+      <p>${esc(equation.explanation)}</p>
+    </figure>`).join('')}
+    ${content.figure ? `<figure class="book-figure">
+      <img src="${esc(content.figure.src)}" alt="${esc(content.figure.alt)}" loading="lazy" decoding="async">
+      <figcaption>${esc(content.figure.caption)}</figcaption>
+    </figure>` : ''}
+    ${content.table ? renderChapterTable(content.table) : ''}
+    ${(content.workedExamples || []).map(example => `<section class="book-example">
+      <h${Math.min(depth + 1, 6)}>${esc(example.title)}</h${Math.min(depth + 1, 6)}>
+      <p><b>条件</b>${esc(example.given)}</p>
+      <ol>${example.steps.map(step => `<li>${esc(step)}</li>`).join('')}</ol>
+      <p><b>结论与边界</b>${esc(example.conclusion)}</p>
+    </section>`).join('')}
+    ${content.commonErrors ? `<section class="book-callout"><b>常见误判</b><ul>${content.commonErrors.map(error => `<li>${esc(error)}</li>`).join('')}</ul></section>` : ''}`;
+  }
+  function topicHasFigure(topics, src) {
+    return topics.some(topic => topic.figure?.src === src
+      || topicHasFigure([...(topic.sections || []), ...(topic.subsectionsContinued || [])], src));
+  }
+  function renderTextbookTopic(topic, depth = 4) {
+    const heading = `h${Math.min(depth, 6)}`;
+    const childTopics = [...(topic.sections || []), ...(topic.subsectionsContinued || [])];
+    return `<section class="book-topic">
+      <${heading}>${esc(topic.heading)}</${heading}>
+      ${(topic.paragraphs || []).map(paragraph => `<p>${esc(paragraph)}</p>`).join('')}
+      ${renderTextbookMaterials(topic, depth)}
+      ${childTopics.map(child => renderTextbookTopic(child, depth + 1)).join('')}
+    </section>`;
+  }
+  function renderTextbookSectionMaterials(section) {
+    const figure = section.figure && !topicHasFigure(section.sections, section.figure.src)
+      ? section.figure
+      : null;
+    if (!(section.equations?.length || figure || section.table || section.workedExamples?.length || section.commonErrors?.length)) return '';
+    return `<section class="book-topic book-section-materials">${renderTextbookMaterials({ ...section, figure })}</section>`;
+  }
+  function renderTextbookChapter(book) {
+    const glossary = {
+      caption: '本章符号与计量口径',
+      headers: ['符号', '定义'],
+      rows: book.notation
+    };
+    const sections = book.sections.map(section => `<details class="book-section">
+      <summary><span>${esc(section.id)}</span><b>${esc(section.title)}</b><span>展开教材正文</span></summary>
+      <div class="book-section-body">
+        <p class="book-purpose">${esc(section.purpose)}</p>
+        ${section.sections.map(topic => renderTextbookTopic(topic)).join('')}
+        ${renderTextbookSectionMaterials(section)}
+        ${section.lab ? `<section class="book-lab">
+          <h4>${esc(section.lab.title)}</h4><p>${esc(section.lab.goal)}</p>
+          ${section.lab.setup ? `<h5>环境与准备</h5><ul>${section.lab.setup.map(item => `<li>${esc(item)}</li>`).join('')}</ul>` : ''}
+          ${section.lab.commands?.map(command => `<pre class="book-command"><code>${esc(command)}</code></pre>`).join('') || ''}
+          <h5>操作步骤</h5><ol>${section.lab.steps.map(step => `<li>${esc(step)}</li>`).join('')}</ol>
+          ${section.lab.expected ? `<h5>预期观察（不是性能保证）</h5><ul>${section.lab.expected.map(item => `<li>${esc(item)}</li>`).join('')}</ul>` : ''}
+          <h5>验收标准</h5><ul>${section.lab.acceptance.map(item => `<li>${esc(item)}</li>`).join('')}</ul>
+          ${section.lab.limitations ? `<p class="book-note"><b>实验边界</b>${esc(section.lab.limitations)}</p>` : ''}
+        </section>` : ''}
+        ${section.exercises?.length ? `<section class="book-exercises">
+          <h4>练习与参考解答</h4>
+          ${section.exercises.map((exercise, index) => `<details class="book-exercise">
+            <summary><span>${String(index + 1).padStart(2, '0')}</span>${esc(exercise.question)}<span>查看解答</span></summary>
+            <p>${esc(exercise.answer)}</p>
+          </details>`).join('')}
+        </section>` : ''}
+      </div>
+    </details>`).join('');
+    const project = book.chapterProject;
+    return `<article class="textbook-chapter">
+      <header class="textbook-header">
+        <p class="textbook-kicker">CHAPTER ${esc(book.chapterId.toUpperCase())} · 深度教材 · 预计 ${esc(book.estimatedStudyHours)} 小时</p>
+        <h3>${esc(book.title)}</h3><p class="textbook-subtitle">${esc(book.subtitle)}</p>
+        <p>${esc(book.readingGuide)}</p>
+      </header>
+      ${book.resources?.length ? `<section class="book-resources"><h4>本地实验资源</h4>
+        ${book.resources.map(resource => `<a class="chip" href="${esc(resource.path)}" download>${esc(resource.label)}</a><p>${esc(resource.description)}</p>`).join('')}
+      </section>` : ''}
+      <div class="book-outcomes">
+        <section><h4>学习成果</h4><ul>${book.outcomes.map(item => `<li>${esc(item)}</li>`).join('')}</ul></section>
+        <section><h4>先修要求与实验条件</h4><ul>${book.prerequisites.map(item => `<li>${esc(item)}</li>`).join('')}</ul></section>
+      </div>
+      ${book.roadmap?.length ? `<section class="book-roadmap"><h4>本章推理路径</h4>
+        <ol>${book.roadmap.map(([label, explanation]) => `<li><b>${esc(label)}</b><span>${esc(explanation)}</span></li>`).join('')}</ol>
+      </section>` : ''}
+      ${renderChapterTable(glossary)}
+      <div class="book-section-list">${sections}</div>
+      <section class="book-project">
+        <h4>${esc(project.title)}</h4>
+        <ul>${project.deliverables.map(item => `<li>${esc(item)}</li>`).join('')}</ul>
+        ${renderChapterTable({caption: '综合项目评分量表', headers: ['维度', '权重', '达标证据'], rows: project.rubric})}
+      </section>
+      <section class="book-references">
+        <h4>参考资料与版本说明</h4>
+        <ol>${book.references.map(reference => `<li><a href="${esc(reference.url)}" target="_blank" rel="noopener noreferrer">${esc(reference.title)}</a><span>${esc(reference.use)}</span></li>`).join('')}</ol>
+        <p>${esc(book.editorialNote)}</p>
+      </section>
+    </article>`;
+  }
+  const chapterTextbookCache = new Map();
+  const chapterTextbookRequests = new Map();
+  async function loadChapterTextbook(chapterId, chapter) {
+    const path = window.CHAPTER_TEXTBOOK_INDEX?.[chapterId];
+    if (!path) return;
+    const panel = $(`[data-chapter-textbook="${chapterId}"]`, chapter);
+    if (!panel || panel.dataset.status === 'loaded' || panel.dataset.status === 'loading') return;
+    panel.dataset.status = 'loading';
+    panel.setAttribute('aria-busy', 'true');
+    panel.innerHTML = '<p class="book-loading" role="status">正在加载本章教材正文…</p>';
+    try {
+      let request = chapterTextbookRequests.get(chapterId);
+      if (!request) {
+        request = fetch(path).then(response => {
+          if (!response.ok) throw new Error(`Chapter content request failed (${response.status}): ${path}`);
+          return response.json();
+        }).then(book => {
+          if (book.chapterId !== chapterId || !Array.isArray(book.sections)) {
+            throw new Error(`Invalid textbook payload for ${chapterId}`);
+          }
+          return book;
+        }).finally(() => chapterTextbookRequests.delete(chapterId));
+        chapterTextbookRequests.set(chapterId, request);
+      }
+      const book = chapterTextbookCache.get(chapterId) || await request;
+      if (!panel.isConnected) return;
+      const chapterData = D.chapters.find(item => item.id === chapterId);
+      const expected = chapterData?.sections.map(section => section.n) || [];
+      const received = book.sections.map(section => section.id);
+      if (expected.length !== received.length || expected.some((id, index) => id !== received[index])) {
+        throw new Error(`Textbook section coverage mismatch for ${chapterId}`);
+      }
+      panel.innerHTML = renderTextbookChapter(book);
+      chapterTextbookCache.set(chapterId, book);
+      panel.dataset.status = 'loaded';
+      panel.setAttribute('aria-busy', 'false');
+      $$('details', panel).forEach(detail => detail.addEventListener('toggle', () => {
+        if (chapter.classList.contains('open')) {
+          const body = $('.ch-body', chapter);
+          body.style.maxHeight = body.scrollHeight + 40 + 'px';
+        }
+      }));
+    } catch (error) {
+      console.error(`Unable to load chapter textbook ${chapterId}:`, error);
+      if (!panel.isConnected) return;
+      panel.dataset.status = 'error';
+      panel.setAttribute('aria-busy', 'false');
+      panel.innerHTML = `<div class="book-load-error" role="alert">
+        <p>教材正文加载失败：${esc(error.message || String(error))}</p>
+        <button class="chip" type="button" data-textbook-retry>重试加载</button>
+      </div>`;
+      $('[data-textbook-retry]', panel).addEventListener('click', () => loadChapterTextbook(chapterId, chapter));
+    } finally {
+      if (chapter.classList.contains('open')) {
+        const body = $('.ch-body', chapter);
+        body.style.maxHeight = body.scrollHeight + 40 + 'px';
+      }
+    }
+  }
   function renderChapters() {
     const wrap = $('#chapterList'); if (!wrap) return;
     let filterPart = 'all';
     const build = (preserveOpen = false) => {
       const openIds = new Set(preserveOpen ? $$('.chapter.open', wrap).map(ch => ch.dataset.id) : []);
+      const openSections = new Set(preserveOpen ? $$('.lesson[open]', wrap).map(lesson => lesson.dataset.section) : []);
       const done = progressSet();
       const bookmarks = bookmarkSet();
       const list = D.chapters.filter(c => filterPart === 'all' || c.part === filterPart);
@@ -495,7 +729,68 @@
           </button>
           <div class="ch-body" id="${c.id}-panel" aria-hidden="true" inert>
             <div class="ch-inner">
-              <ul class="sec-list">${c.sections.map(s => `<li><span class="sn">${s.n}</span><span>${esc(s.t)}</span></li>`).join('')}</ul>
+              ${(() => {
+                const guide = window.CHAPTER_GUIDES[c.id];
+                const bridge = window.CHAPTER_BRIDGES[c.id];
+                const figure = window.CHAPTER_FIGURES[c.id];
+                const equation = window.CHAPTER_EQUATIONS[c.id];
+                const table = window.CHAPTER_TABLES[c.id];
+                const quiz = window.CHAPTER_QUIZZES[c.id];
+                if (!guide) throw new Error(`Missing chapter guide for ${c.id}`);
+                if (!bridge) throw new Error(`Missing learning bridge for ${c.id}`);
+                if (!figure || !equation || !table || !quiz) throw new Error(`Missing teaching material for ${c.id}`);
+                return `<section class="chapter-guide" aria-label="本章学习与实验指南">
+                  <div class="guide-goal"><b>学习目标</b><p>${esc(guide.goal)}</p></div>
+                  <div class="guide-lab"><b>实验步骤</b><ol>${guide.steps.map(step => `<li>${esc(step)}</li>`).join('')}</ol></div>
+                  <div class="guide-bridge"><b>前置依赖</b><p>${esc(bridge.prereq)}</p><b>知识衔接</b><p>${esc(bridge.bridge)}</p></div>
+                  <div class="guide-result"><b>交付物</b><p>${esc(guide.output)}</p><b>边界提醒</b><p>${esc(guide.caution)}</p></div>
+                  <div class="guide-protocol"><b>实验记录规范</b><p>记录设备型号与拓扑、驱动/固件、编译器和框架版本、完整命令与编译参数、输入 shape/dtype/stride、随机种子、预热与重复次数、原始样本、正确性容差及 profiler 配置。将首次编译/分配与稳态分开；不得把本页演示值写成目标设备实测结果。</p></div>
+                  <nav class="guide-refs" aria-label="本章一手参考资料"><b>一手资料</b>${guide.refs.map(([title, url]) => `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(title)} ↗</a>`).join('')}</nav>
+                </section>`;
+              })()}
+              ${window.CHAPTER_TEXTBOOK_INDEX?.[c.id] ? `<div class="chapter-textbook-slot" data-chapter-textbook="${c.id}" data-status="idle" aria-live="polite">
+                <p>展开章节时加载独立教材正文；包含逐节推导、实验方案、练习和参考解答。</p>
+              </div>` : ''}
+              ${(() => {
+                const figure = window.CHAPTER_FIGURES[c.id];
+                const equation = window.CHAPTER_EQUATIONS[c.id];
+                const table = window.CHAPTER_TABLES[c.id];
+                const quiz = window.CHAPTER_QUIZZES[c.id];
+                return `<section class="chapter-teaching" aria-label="本章图示、公式与自测">
+                  ${renderChapterFigure(c.id, figure)}
+                  <section class="equation-card" aria-label="关键公式">
+                    <h3>${esc(equation.label)}</h3>
+                    <div class="equation-math"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block">${equation.math}</math></div>
+                    <p>${esc(equation.note)}</p>
+                  </section>
+                  ${renderChapterTable(table)}
+                  <section class="chapter-quiz" aria-label="本章自测">
+                    <h3>自测与答案</h3>
+                    ${quiz.map(([question, answer], index) => `<details class="quiz-item">
+                      <summary><span>${String(index + 1).padStart(2, '0')}</span>${esc(question)}<span class="quiz-cue">展开解析</span></summary>
+                      <p>${esc(answer)}</p>
+                    </details>`).join('')}
+                  </section>
+                </section>`;
+              })()}
+              <div class="sec-list">${c.sections.map(s => {
+                const lesson = window.LESSONS[s.n];
+                if (!lesson) throw new Error(`Missing lesson content for section ${s.n}`);
+                const depth = window.LESSON_DEPTH[s.n];
+                if (!depth) throw new Error(`Missing technical deep dive for section ${s.n}`);
+                const example = window.LESSON_EXAMPLES[s.n];
+                if (!example) throw new Error(`Missing worked example for section ${s.n}`);
+                return `<details class="lesson" data-section="${esc(s.n)}">
+                  <summary><span class="sn">${s.n}</span><span class="lesson-title">${esc(s.t)}</span><span class="lesson-cue">推导与实践</span></summary>
+                  <div class="lesson-body">
+                    <p>${esc(lesson.body)}</p>
+                    <p><b>技术拆解</b>${esc(depth)}</p>
+                    <p><b>算例 / 工程案例</b>${esc(example)}</p>
+                    <p><b>实践路径</b>${esc(lesson.practice)}</p>
+                    <p><b>验收要点</b>${esc(lesson.check)}</p>
+                  </div>
+                </details>`;
+              }).join('')}</div>
               <div class="gate"><b>章门</b> · ${esc(c.gate)}</div>
               <div class="chapter-actions">
                 <button class="chip ${done.has(c.id) ? 'on' : ''}" type="button" aria-label="${done.has(c.id) ? '取消' : '标记'}第 ${c.n} 章${done.has(c.id) ? '已完成' : '为已完成'}" aria-pressed="${done.has(c.id)}" data-mark="${c.id}" style="display:inline-flex;gap:8px;align-items:center">
@@ -508,6 +803,10 @@
             </div>
           </div>
         </article>`).join('');
+      openSections.forEach(section => {
+        const lesson = $(`.lesson[data-section="${section}"]`, wrap);
+        if (lesson) lesson.open = true;
+      });
       openIds.forEach(id => {
         const ch = $(`#${id}`, wrap);
         if (!ch) return;
@@ -517,6 +816,7 @@
         body.setAttribute('aria-hidden', 'false');
         body.removeAttribute('inert');
         body.style.maxHeight = body.scrollHeight + 40 + 'px';
+        loadChapterTextbook(id, ch);
       });
       $$('.chapter', wrap).forEach(ch => {
         const head = $('.ch-head', ch), body = $('.ch-body', ch);
@@ -526,8 +826,16 @@
           body.setAttribute('aria-hidden', String(!open));
           body.toggleAttribute('inert', !open);
           head.setAttribute('aria-expanded', String(open));
+          if (open) loadChapterTextbook(ch.dataset.id, ch);
         });
       });
+      $$('details', wrap).forEach(detail => detail.addEventListener('toggle', () => {
+        const chapter = detail.closest('.chapter.open');
+        if (chapter) {
+          const body = $('.ch-body', chapter);
+          body.style.maxHeight = body.scrollHeight + 40 + 'px';
+        }
+      }));
       $$('[data-mark]', wrap).forEach(el => el.addEventListener('click', () => {
         const s = progressSet(); const id = el.dataset.mark;
         s.has(id) ? s.delete(id) : s.add(id); store.set('progress', [...s]);
@@ -556,6 +864,7 @@
         body.setAttribute('aria-hidden', 'false');
         body.removeAttribute('inert');
         head.setAttribute('aria-expanded', 'true');
+        loadChapterTextbook(chapter.id, el);
         el.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
       }
     }

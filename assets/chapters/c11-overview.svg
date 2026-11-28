@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" role="img" aria-labelledby="title desc">
+  <title id="title">低精度表示与矩阵乘数据流</title>
+  <desc id="desc">输入张量经格式编码与尺度元数据配对，低精度乘法的部分和进入较宽累加器，再转换为输出格式。示意不代表具体硬件实现。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L9,3 z" fill="#64748b"/>
+    </marker>
+    <style>
+      .box{fill:#f8fafc;stroke:#64748b;stroke-width:2;rx:12}
+      .meta{fill:#fff7ed;stroke:#f97316;stroke-width:2;rx:10}
+      .calc{fill:#eff6ff;stroke:#2563eb;stroke-width:2;rx:12}
+      .out{fill:#ecfdf5;stroke:#059669;stroke-width:2;rx:12}
+      .t{font:600 17px sans-serif;fill:#0f172a}
+      .s{font:14px sans-serif;fill:#334155}
+      .line{stroke:#64748b;stroke-width:2.5;fill:none;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="960" height="360" fill="#ffffff"/>
+  <text x="32" y="34" class="t">量化契约：编码、scale、舍入与累加必须一起说明</text>
+  <rect x="36" y="112" width="160" height="94" class="box"/>
+  <text x="116" y="146" text-anchor="middle" class="t">实数输入</text>
+  <text x="116" y="174" text-anchor="middle" class="s">A、B 与形状</text>
+  <rect x="250" y="112" width="174" height="94" class="box"/>
+  <text x="337" y="146" text-anchor="middle" class="t">格式编码</text>
+  <text x="337" y="174" text-anchor="middle" class="s">FP8 / FP4 / INT4</text>
+  <rect x="265" y="232" width="144" height="62" class="meta"/>
+  <text x="337" y="257" text-anchor="middle" class="t">scale 元数据</text>
+  <text x="337" y="279" text-anchor="middle" class="s">粒度 / 精度</text>
+  <rect x="490" y="112" width="166" height="94" class="calc"/>
+  <text x="573" y="146" text-anchor="middle" class="t">低精度乘法</text>
+  <text x="573" y="174" text-anchor="middle" class="s">按块配对尺度</text>
+  <rect x="720" y="112" width="190" height="94" class="out"/>
+  <text x="815" y="146" text-anchor="middle" class="t">累加与输出</text>
+  <text x="815" y="174" text-anchor="middle" class="s">accumulator / cast</text>
+  <path d="M196 159 H242" class="line"/>
+  <path d="M424 159 H482" class="line"/>
+  <path d="M656 159 H712" class="line"/>
+  <path d="M337 232 V214 H490" class="line"/>
+  <text x="480" y="330" class="s">概念示意；具体编码、缩放位置、舍入和累加路径依格式、库版本及目标设备定义。</text>
+</svg>

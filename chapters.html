@@ -3,22 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>GPU 性能优化学习路线：24 章 CUDA / Triton / PyTorch | CudaBook</title>
-<meta name="description" content="从 GPU 性能度量、CUDA 内核与 Triton，到大模型算子、PyTorch Dispatcher 和国产芯片适配的 24 章学习路线，含节级目录与实践章门。">
+<title>GPU 算子专业教材：24 章 CUDA / Triton / PyTorch | CudaBook</title>
+<meta name="description" content="24 章 GPU 算子教材：覆盖 CUDA、Triton、大模型算子、PyTorch 与多后端，提供逐节推导、实验步骤、验收标准和参考资料。">
 <meta name="theme-color" content="#06070b">
 <meta name="color-scheme" content="dark light">
 <meta property="og:type" content="website">
 <meta property="og:locale" content="zh_CN">
 <meta property="og:site_name" content="CudaBook">
-<meta property="og:title" content="GPU 性能优化学习路线：24 章 CUDA / Triton / PyTorch | CudaBook">
-<meta property="og:description" content="从 GPU 性能度量、CUDA 内核与 Triton，到大模型算子、PyTorch Dispatcher 和国产芯片适配的 24 章学习路线，含节级目录与实践章门。">
+<meta property="og:title" content="GPU 算子专业教材：24 章 CUDA / Triton / PyTorch | CudaBook">
+<meta property="og:description" content="24 章 GPU 算子教材：覆盖 CUDA、Triton、大模型算子、PyTorch 与多后端，提供逐节推导、实验步骤、验收标准和参考资料。">
 <meta property="og:url" content="https://www.cudabook.com/chapters.html">
 <meta name="twitter:card" content="summary">
 <link rel="canonical" href="https://www.cudabook.com/chapters.html">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/style.css">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://www.cudabook.com/#website","url":"https://www.cudabook.com/","name":"CudaBook","inLanguage":"zh-CN"},{"@type":"WebPage","@id":"https://www.cudabook.com/chapters.html#webpage","url":"https://www.cudabook.com/chapters.html","name":"GPU 性能优化学习路线：24 章 CUDA / Triton / PyTorch | CudaBook","isPartOf":{"@id":"https://www.cudabook.com/#website"},"inLanguage":"zh-CN","description":"从 GPU 性能度量、CUDA 内核与 Triton，到大模型算子、PyTorch Dispatcher 和国产芯片适配的 24 章学习路线。"},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"首页","item":"https://www.cudabook.com/"},{"@type":"ListItem","position":2,"name":"知识体系","item":"https://www.cudabook.com/chapters.html"}]}]}
+{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://www.cudabook.com/#website","url":"https://www.cudabook.com/","name":"CudaBook","inLanguage":"zh-CN"},{"@type":"WebPage","@id":"https://www.cudabook.com/chapters.html#webpage","url":"https://www.cudabook.com/chapters.html","name":"GPU 算子专业教材：CUDA / Triton / PyTorch | CudaBook","isPartOf":{"@id":"https://www.cudabook.com/#website"},"inLanguage":"zh-CN","description":"24 章 GPU 算子教材，含逐节推导、实验步骤、验收标准和参考资料。"},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"首页","item":"https://www.cudabook.com/"},{"@type":"ListItem","position":2,"name":"知识体系","item":"https://www.cudabook.com/chapters.html"}]}]}
 </script>
 </head>
 <body data-page="chapters">
@@ -31,7 +31,7 @@
     <div class="pg-head">
       <div class="kicker">CURRICULUM · 24 CHAPTERS</div>
       <h1 style="margin-top:12px">知识体系：按依赖顺序，一章一章过</h1>
-      <p class="lead" style="margin-top:14px">每章都有节级目录和一道「章门」。门不过，不进下一章——这是这套体系与普通教程最大的区别。</p>
+      <p class="lead" style="margin-top:14px">每章提供学习目标、可执行实验和参考资料；每节包含概念讲解、技术拆解、实践路径与验收要点。独立长篇教材按章拆分并按需加载：当前第 1 章已扩展为完整推导、实验、练习与项目，其余章节继续逐章深化。性能结论必须绑定设备、软件版本和测量口径。</p>
     </div>
 
     <div class="grid g2" style="margin:26px 0 6px;align-items:center">
@@ -45,8 +45,8 @@
       </div>
       <div class="card">
         <div class="kicker">HOW TO READ</div>
-        <h3 style="margin:8px 0 8px">三种深度，按需钻取</h3>
-        <p style="font-size:13px">① 点章节标题展开节级目录 → ② 看「章门」判断是否过关 → ③ 直接进算子页看对应实验。三层钻取都不离开本站。</p>
+        <h3 style="margin:8px 0 8px">建议阅读顺序</h3>
+        <p style="font-size:13px">① 看本章目标与前置依赖 → ② 展开小节推导并完成实验 → ③ 按验收要点检查结果 → ④ 阅读一手资料并通过章门。不同硬件和软件版本需独立验证。</p>
       </div>
     </div>
 
@@ -80,6 +80,11 @@
 
 <div id="app-footer"></div>
 <script src="assets/data.js"></script>
+<script src="assets/lessons.js"></script>
+<script src="assets/lesson-depth.js"></script>
+<script src="assets/lesson-examples.js"></script>
+<script src="assets/chapter-visuals.js"></script>
+<script src="assets/chapter-index.js"></script>
 <script src="assets/app.js"></script>
 </body>
 </html>

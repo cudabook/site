@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 420" role="img" aria-labelledby="title desc">
+  <title id="title">Tensor 布局到 kernel 的执行路径</title>
+  <desc id="desc">Tensor 的逻辑索引经 size 和 stride 定位共享 storage；算子随后经过 Python 前端、Dispatcher、后端实现和 runtime，进入设备 kernel。底部对照 eager、CUDA Graph 和 compile 执行方式。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#64748b"/></marker>
+    <style>
+      .b{fill:#f8fafc;stroke:#64748b;stroke-width:2;rx:10}.p{fill:#eff6ff;stroke:#2563eb;stroke-width:2;rx:10}
+      .m{fill:#fff7ed;stroke:#ea580c;stroke-width:2;rx:10}.g{fill:#ecfdf5;stroke:#059669;stroke-width:2;rx:10}
+      .t{font:600 15px sans-serif;fill:#0f172a}.s{font:13px sans-serif;fill:#334155}.a{stroke:#64748b;stroke-width:2.2;fill:none;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="980" height="420" fill="#fff"/>
+  <text x="28" y="32" class="t">从逻辑 Tensor 到设备执行：每一层都可能改变成本</text>
+  <rect x="28" y="83" width="150" height="82" class="b"/><text x="103" y="114" text-anchor="middle" class="t">size / stride</text><text x="103" y="139" text-anchor="middle" class="s">逻辑索引</text>
+  <rect x="216" y="83" width="150" height="82" class="b"/><text x="291" y="114" text-anchor="middle" class="t">Storage</text><text x="291" y="139" text-anchor="middle" class="s">地址与 offset</text>
+  <rect x="404" y="83" width="150" height="82" class="p"/><text x="479" y="114" text-anchor="middle" class="t">Python / ATen</text><text x="479" y="139" text-anchor="middle" class="s">算子语义</text>
+  <rect x="592" y="83" width="150" height="82" class="m"/><text x="667" y="114" text-anchor="middle" class="t">Dispatcher</text><text x="667" y="139" text-anchor="middle" class="s">key / metadata</text>
+  <rect x="780" y="83" width="170" height="82" class="g"/><text x="865" y="114" text-anchor="middle" class="t">Backend / kernel</text><text x="865" y="139" text-anchor="middle" class="s">runtime / stream</text>
+  <path d="M178 124 H208" class="a"/><path d="M366 124 H396" class="a"/><path d="M554 124 H584" class="a"/><path d="M742 124 H772" class="a"/>
+  <text x="30" y="222" class="t">执行模式关注点</text>
+  <rect x="32" y="246" width="276" height="112" class="b"/><text x="170" y="277" text-anchor="middle" class="t">Eager</text><text x="170" y="305" text-anchor="middle" class="s">逐次 Python / host 提交</text><text x="170" y="330" text-anchor="middle" class="s">灵活；关注 launch 与同步</text>
+  <rect x="350" y="246" width="276" height="112" class="p"/><text x="488" y="277" text-anchor="middle" class="t">CUDA Graph</text><text x="488" y="305" text-anchor="middle" class="s">capture 后反复 replay</text><text x="488" y="330" text-anchor="middle" class="s">检查地址、生命周期与动态性</text>
+  <rect x="668" y="246" width="276" height="112" class="m"/><text x="806" y="277" text-anchor="middle" class="t">torch.compile</text><text x="806" y="305" text-anchor="middle" class="s">图捕获与编译后端</text><text x="806" y="330" text-anchor="middle" class="s">区分编译、稳态和 graph break</text>
+  <text x="30" y="393" class="s">非计算来源可包括 Python/dispatch、launch、layout copy、同步、allocator、compile 与请求调度。</text>
+</svg>

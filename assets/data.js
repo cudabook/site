@@ -224,13 +224,14 @@ window.DB = {
         {n:'19.7',t:'Profiler 与 kineto 读法'}
       ]},
     { id:'c20', n:20, part:'p7', title:'国产算力全景与选型', level:'L2', cards:'文档为主', time:'5h', tags:['昇腾','MUSA','CANN'],
-      gate:'九家栈对照表 + 一次选型四问的书面结论',
+      gate:'九家栈证据表 + PyTorch 异构后端 RMSNorm 回归与选型结论',
       sections:[
         {n:'20.1',t:'九家梯队与技术路线'},
         {n:'20.2',t:'软件栈成熟度的五个观察指标'},
         {n:'20.3',t:'性能口径陷阱：为什么两家算力不可比'},
         {n:'20.4',t:'官方榜测什么、不测什么'},
-        {n:'20.5',t:'选型四问：模型支持度 / 精度记录 / 长跑稳定 / 迁移成本'}
+        {n:'20.5',t:'选型四问：模型支持度 / 精度记录 / 长跑稳定 / 迁移成本'},
+        {n:'20.6',t:'附录：Ascend、TPU、MLU 与其他 XPU 的 PyTorch 适配实战'}
       ]},
     { id:'c21', n:21, part:'p7', title:'适配第一性问题：API 映射', level:'L2', cards:'文档+单点', time:'6h', tags:['API 映射','条件编译'],
       gate:'产出一张 CUDA → 九家的 API 对照表（含 stream/event/collective）',

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" role="img" aria-labelledby="title desc">
+<title id="title">多后端统一与自动生成四闸</title><desc id="desc">统一接口或DSL生成候选经沙箱、独立参考、目标运行和性能，随后通过正确性、性能、许可、维护四闸发布或拒绝。</desc>
+<rect width="960" height="540" fill="#10131a"/><g font-family="sans-serif" fill="#eef3ff" text-anchor="middle">
+<text x="480" y="42" font-size="26" font-weight="700">生成候选的受约束流水线</text>
+<g fill="#171d29" stroke="#7b5cff" stroke-width="3"><rect x="70" y="100" width="170" height="100" rx="12"/><rect x="295" y="100" width="170" height="100" rx="12"/><rect x="520" y="100" width="170" height="100" rx="12"/><rect x="745" y="100" width="145" height="100" rx="12"/></g>
+<g fill="#eef3ff" font-size="17"><text x="155" y="142">规格与候选</text><text x="155" y="174">来源 · seed</text><text x="380" y="142">沙箱与编译</text><text x="380" y="174">资源 · 超时</text><text x="605" y="142">独立与目标</text><text x="605" y="174">精度 · 运行</text><text x="817" y="142">发布或拒绝</text><text x="817" y="174">保存证据</text></g>
+<g stroke="#94a3b8" stroke-width="4" fill="none"><path d="M240 150H295M465 150H520M690 150H745"/></g>
+<g><rect x="105" y="270" width="170" height="100" rx="12" fill="#2a202c" stroke="#f472b6" stroke-width="3"/><rect x="305" y="270" width="170" height="100" rx="12" fill="#17252a" stroke="#38bdf8" stroke-width="3"/><rect x="505" y="270" width="170" height="100" rx="12" fill="#25221a" stroke="#ffb454" stroke-width="3"/><rect x="705" y="270" width="170" height="100" rx="12" fill="#18251f" stroke="#4ade80" stroke-width="3"/></g>
+<g fill="#eef3ff" font-size="18"><text x="190" y="312">1 正确性</text><text x="390" y="312">2 性能</text><text x="590" y="312">3 许可</text><text x="790" y="312">4 可维护</text><text x="480" y="420" font-size="20">任一闸失败都不进入发布，且保留原始候选与原因</text></g>
+</g></svg>

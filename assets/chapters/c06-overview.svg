@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" role="img" aria-labelledby="title desc">
+  <title id="title">CUDA 内核优化阶梯与诊断闭环</title>
+  <desc id="desc">显示从朴素 GEMM 到寄存器 tiling、shared memory、双缓冲、向量化及受支持 cluster 的六步优化路线，并关联索引布局、同步、精度、Nsight 指标和端到端验证。</desc>
+  <defs>
+    <linearGradient id="bg" x2="0" y2="1"><stop stop-color="#f8fbff"/><stop offset="1" stop-color="#eaf1fa"/></linearGradient>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0 0L10 5 0 10z" fill="#466a91"/></marker>
+    <style>
+      text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;fill:#17324d}.h{font-size:25px;font-weight:700}
+      .label{font-size:17px;font-weight:650}.small{font-size:14px;fill:#50677d}
+      .box{fill:#fff;stroke:#6685a5;stroke-width:2;rx:12}.blue{fill:#dcecff;stroke:#3673ad;stroke-width:2;rx:12}
+      .gold{fill:#fff0d6;stroke:#c58a27;stroke-width:2;rx:12}.green{fill:#e2f4e9;stroke:#4e9262;stroke-width:2;rx:12}
+      .line{stroke:#466a91;stroke-width:3;fill:none;marker-end:url(#arrow)}.dash{stroke:#7290ad;stroke-width:2;fill:none;stroke-dasharray:8 7;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="1280" height="720" fill="url(#bg)"/>
+  <text x="54" y="52" class="h">从正确基线到可证伪的优化阶梯</text>
+  <text x="54" y="81" class="small">每一级保留相同 workload、数值门和测量边界；不承诺性能单调提升</text>
+  <rect x="55" y="125" width="170" height="92" class="box"/><text x="82" y="158" class="label">1 · Naive</text><text x="80" y="185" class="small">直接读 A / B</text>
+  <rect x="245" y="125" width="170" height="92" class="blue"/><text x="271" y="158" class="label">2 · Tiling</text><text x="269" y="185" class="small">寄存器复用</text>
+  <rect x="435" y="125" width="170" height="92" class="gold"/><text x="461" y="158" class="label">3 · Shared</text><text x="459" y="185" class="small">CTA 内复用</text>
+  <rect x="625" y="125" width="170" height="92" class="green"/><text x="651" y="158" class="label">4 · 双缓冲</text><text x="649" y="185" class="small">搬运/计算流水</text>
+  <rect x="815" y="125" width="170" height="92" class="blue"/><text x="841" y="158" class="label">5 · 向量化</text><text x="839" y="185" class="small">对齐访问</text>
+  <rect x="1005" y="125" width="220" height="92" class="gold"/><text x="1032" y="158" class="label">6 · Cluster*</text><text x="1031" y="185" class="small">跨 CTA 协作（若支持）</text>
+  <path d="M225 171H237M415 171H427M605 171H617M795 171H807M985 171H997" class="line"/>
+  <text x="55" y="264" class="h">每级都要复核的四个维度</text>
+  <rect x="60" y="288" width="250" height="84" class="box"/><text x="85" y="321" class="label">地址 / Layout</text><text x="84" y="348" class="small">stride · 对齐 · 边界 mask</text>
+  <rect x="350" y="288" width="250" height="84" class="box"/><text x="376" y="321" class="label">资源 / 调度</text><text x="375" y="348" class="small">register · smem · occupancy</text>
+  <rect x="640" y="288" width="250" height="84" class="box"/><text x="666" y="321" class="label">同步 / 数值</text><text x="665" y="348" class="small">依赖 · 误差 · dtype</text>
+  <rect x="930" y="288" width="290" height="84" class="box"/><text x="956" y="321" class="label">证据 / 版本</text><text x="955" y="348" class="small">Profiler · exact target · trace</text>
+  <path d="M185 217V280M475 217V280M765 217V280M1075 217V280" class="dash"/>
+  <text x="55" y="425" class="h">工具分工与测量闭环</text>
+  <rect x="60" y="454" width="245" height="92" class="blue"/><text x="92" y="489" class="label">Nsight Systems</text><text x="86" y="518" class="small">host/stream/关键路径</text>
+  <rect x="365" y="454" width="245" height="92" class="gold"/><text x="400" y="489" class="label">Nsight Compute</text><text x="393" y="518" class="small">kernel 资源与指标</text>
+  <rect x="670" y="454" width="245" height="92" class="green"/><text x="701" y="489" class="label">Correctness</text><text x="700" y="518" class="small">边界 / 同步 / 精度</text>
+  <rect x="975" y="454" width="245" height="92" class="box"/><text x="1018" y="489" class="label">独立 Benchmark</text><text x="1003" y="518" class="small">同边界原始样本</text>
+  <path d="M305 500H357M610 500H662M915 500H967" class="line"/>
+  <path d="M1095 555C1095 620 180 620 180 555" class="dash"/>
+  <text x="400" y="607" class="small">写出假设 → 检查资源/Profiler → 验证正确性 → 以端到端时间接受或回退</text>
+  <rect x="65" y="642" width="1150" height="42" class="box"/>
+  <text x="85" y="669" class="small">数学账本：FLOPs + 逻辑 bytes；目标层级物理 bytes、实际指令和时间分别标注，不混为一谈。</text>
+  <text x="55" y="710" class="small">* cluster、异步机制和指标支持依 CUDA/GPU/Nsight 版本，须核对官方文档。</text>
+</svg>

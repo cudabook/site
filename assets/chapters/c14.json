@@ -1,0 +1,727 @@
+{
+  "schemaVersion": 1,
+  "chapterId": "c14",
+  "title": "推理系统与端到端",
+  "subtitle": "把模型服务拆成依赖图、批处理、KV 管理与 kernel 关键路径，再用用户可见 SLO 验收优化。",
+  "estimatedStudyHours": 7,
+  "readingGuide": "先画请求生命周期，再把 prefill、decode、调度、采样、网络与排队映射到可观测事件。kernel 估算用于解释潜力，不等于服务测量；P50/P99 和吞吐必须来自明确到达率、输入/输出长度与并发条件的端到端压测。",
+  "outcomes": [
+    "画出 vLLM/SGLang 类推理引擎中的模型、调度和 kernel 依赖图。",
+    "解释连续批处理对 GEMM shape、KV 访问和调度成本的影响。",
+    "比较 prefill/decode 的算子和资源特征，理解 PD 分离的代价。",
+    "评估投机解码与 KV 压缩的计算、带宽和质量权衡。",
+    "从端到端 trace 归因 kernel、排队、CPU 调度和通信时间。",
+    "以实测 SLO、吞吐和单位成本做上线判断，不把 kernel 估计当服务结果。"
+  ],
+  "prerequisites": [
+    "熟悉 Transformer attention、KV cache、矩阵乘和基本服务指标。",
+    "能区分请求延迟、token 间隔和总吞吐。",
+    "推理实验需一个可运行的模型服务和稳定压测客户端；单 kernel 测试不能替代服务实验。"
+  ],
+  "roadmap": [
+    ["1 · 图", "从请求进入到输出 token 建立依赖时间线。"],
+    ["2 · 批", "观察连续批处理如何改变执行 shape 与缓存访问。"],
+    ["3 · 阶段", "分开分析 prefill、decode 和 PD 分离。"],
+    ["4 · 新技术", "量化投机接受率和 KV 压缩误差/带宽。"],
+    ["5 · 验收", "用端到端分位数、吞吐和成本检查真实收益。"]
+  ],
+  "notation": [
+    ["TTFT", "请求提交至首 token 可见的时间；测量边界须声明。"],
+    ["TPOT", "生成阶段相邻输出 token 的时间统计；定义需说明首尾处理。"],
+    ["P50/P99", "指定样本分布下请求指标的第 50/99 百分位。"],
+    ["SLO", "业务约定的质量和时延/错误目标，不是 profiler 计数器。"],
+    ["KV", "attention 的 key/value 缓存；占用受层数、token、head 和 dtype 影响。"]
+  ],
+  "sections": [
+    {
+      "id": "14.1",
+      "title": "vLLM / SGLang 的算子依赖图",
+      "purpose": "将 serving 引擎的调度和模型执行连接到真实 kernel，而不将框架名称当作性能解释。",
+      "sections": [
+        {
+          "heading": "从请求路径到执行图",
+          "paragraphs": [
+            "一次生成请求通常经历排队、tokenize、调度、prefill、重复 decode、采样和响应传输。引擎维护请求状态、批次和 KV block；模型图包含 attention、线性层、归一化、激活以及 cache 读写。调度器决策会改变每次 kernel 的 batch/token 形状，因此同一模型权重并不意味着固定 kernel 工作量。",
+            "vLLM 的 PagedAttention 与 KV block 管理、SGLang 的运行时与 RadixAttention 等机制都应以对应版本官方文档和实现为准。系统可能选择不同 attention backend、融合路径或 CUDA graph；只凭框架名无法推断具体 kernel、缓存布局或并发语义。诊断应保存版本、配置和可观测执行轨迹。"
+          ],
+          "equations": [
+            {
+              "label": "请求端到端时间分解",
+              "mathml": "<mrow><mi>T</mi><mo>=</mo><msub><mi>T</mi><mi>queue</mi></msub><mo>+</mo><msub><mi>T</mi><mi>prefill</mi></msub><mo>+</mo><msub><mi>T</mi><mi>decode</mi></msub><mo>+</mo><msub><mi>T</mi><mi>post</mi></msub></mrow>",
+              "explanation": "此为不重叠分段的概念分解；并发请求、流水和网络重叠时要依 trace 识别关键路径。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "按阶段分解一条假设请求",
+              "given": "一次假设测量中排队 20 ms、prefill 35 ms、decode 90 ms、响应后处理 5 ms，且阶段串行。",
+              "steps": [
+                "请求时间为 20+35+90+5=150 ms。",
+                "排队占比为 20/150≈13.3%。",
+                "只看模型 kernel 时会漏掉该排队部分。"
+              ],
+              "conclusion": "数字仅为演示分解算法；生产 SLO 必须由实际负载测得。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c14-overview.svg",
+            "alt": "请求由调度器进入 prefill 与反复 decode，经过 KV cache、模型 kernel 和响应路径。",
+            "caption": "推理依赖图概念示意；未绑定 vLLM 或 SGLang 的具体版本实现。"
+          },
+          "table": {
+            "caption": "将观测事件映射到候选组件",
+            "headers": ["观测", "候选来源", "下一项证据"],
+            "rows": [
+              ["TTFT 升高", "排队、prefill、tokenize", "分阶段 trace"],
+              ["TPOT 尾部抖动", "批次变化、KV 带宽、抢占", "每步 batch 与 KV 指标"],
+              ["GPU 有空洞", "CPU 调度、同步或等待", "系统时间线"],
+              ["kernel 快但吞吐低", "并发、排队、请求分布", "端到端压测"]
+            ]
+          }
+        },
+        {
+          "heading": "算子依赖与系统边界",
+          "paragraphs": [
+            "单个模型 step 由多个 kernel 及其数据依赖组成。前一层输出必须完成后下一层才能消费，但 host 端调度、不同请求的 decode 和异步拷贝可能并发。CUDA event、stream 和 graph capture 能改变提交开销及调度方式，具体行为应查 PyTorch/CUDA 文档并在目标路径验证。",
+            "Profiler 的 kernel 行通常不含请求排队、tokenize 或网络发送；服务端测得的延迟则包含这些因素和并发影响。应维护两份视图：模型/kernel 时间线用于定位设备工作，服务请求 trace 用于 SLO 归因。两者以 request id 或阶段边界关联，不把 kernel 时间简单相加覆盖实际并发。"
+          ],
+          "equations": [
+            {
+              "label": "关键路径时间下界",
+              "mathml": "<mrow><msub><mi>T</mi><mi>graph</mi></msub><mo>≥</mo><mi>max</mi><mo>(</mo><msub><mi>T</mi><mi>critical</mi></msub><mo>,</mo><mfrac><mi>W</mi><mi>R</mi></mfrac><mo>)</mo></mrow>",
+              "explanation": "W/R 是按资源能力得到的简化工作量下界；实际存在依赖、调度、资源竞争和同步开销。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "kernel estimate 与服务延迟的边界",
+              "given": "某请求 kernel 关键路径估计 40 ms，排队 15 ms、tokenize 4 ms、网络/后处理 6 ms；假设这些项串行且不重叠。",
+              "steps": [
+                "端到端估计为 40+15+4+6=65 ms。",
+                "kernel 占该示例总计 40/65≈61.5%。",
+                "优化 kernel 10% 可节省 4 ms；其他项不变时总时长变为 61 ms。"
+              ],
+              "conclusion": "此为估算示例，不是实际服务测量；真实并行和排队关系需 trace 验证。"
+            }
+          ],
+          "commonErrors": [
+            "把 profiler 中 kernel 总和当作请求延迟。",
+            "从框架名字推断某一固定 attention kernel。",
+            "忽略 CPU scheduler、请求排队和响应发送。",
+            "将理论 kernel 节省直接承诺为端到端 SLO 改善。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "请求阶段 Trace 与 GPU Kernel 时间线关联",
+        "goal": "为一个可用服务的请求关联阶段 trace 与 GPU kernel 时间线。",
+        "setup": [
+          "启动固定模型版本并保存服务配置。",
+          "准备带 request id 的客户端请求与阶段记录。",
+          "隔离其他负载并记录设备、驱动和 profiler 配置。"
+        ],
+        "steps": [
+          "定义 request id、提示长度、输出长度和并发条件。",
+          "采集请求级 TTFT/总时延与阶段事件。",
+          "对代表性请求采集 GPU timeline 和 kernel shape。",
+          "将模型 kernel、排队、CPU 和传输区间分开标注。",
+          "对比 trace 关键路径与 kernel 局部时间，列出未解释项。"
+        ],
+        "acceptance": [
+          "请求延迟与 kernel 时间范围明确区分。",
+          "请求输入/输出长度和并发负载可复现。",
+          "框架版本和 backend 配置记录完整。"
+        ],
+        "limitations": "单次 trace 不能代表 SLO 分布；Profiler 开销可能扰动时间，须与无 profiler 服务压测对照。"
+      },
+      "exercises": [
+        {
+          "question": "若 TTFT 由排队 12 ms、prefill 28 ms 和后处理 3 ms 串行组成，TTFT 是多少？",
+          "answer": "12+28+3=43 ms。"
+        },
+        {
+          "question": "kernel 关键路径估计 50 ms，端到端却为 120 ms，差额能直接归因网络吗？",
+          "answer": "不能。差额可能来自排队、CPU 调度、tokenize、同步、网络、采样或测量边界；需用请求 trace 和系统时间线分解。"
+        }
+      ]
+    },
+    {
+      "id": "14.2",
+      "title": "连续批处理如何改变算子负载",
+      "purpose": "说明动态请求进入和退出如何改变每步 batch、kernel shape、KV 访问和调度公平性。",
+      "sections": [
+        {
+          "heading": "从静态 batch 到连续 batch",
+          "paragraphs": [
+            "静态 batch 通常等待一组请求同步完成某阶段；连续批处理允许完成请求退出、等待请求进入，减少因最长序列阻塞的空闲。代价是每个 decode step 的活动序列集合变化，batch 行数、KV block 集合和注意力长度持续改变。运行时要维护请求队列和块映射，管理开销与模型计算同样属于系统成本。",
+            "批处理提高并发利用率不保证所有单请求延迟都降低。更多并发会增加显存压力、排队和请求竞争；长 prompt 与长生成请求可能影响短请求公平。调度策略的目标函数（吞吐、TTFT、TPOT 或优先级）不同，不能用单一 tokens/s 说明体验。"
+          ],
+          "equations": [
+            {
+              "label": "KV cache 逻辑容量近似",
+              "mathml": "<mrow><mi>M</mi><mo>≈</mo><mn>2</mn><mi>L</mi><mi>N</mi><mi>H</mi><mi>b</mi></mrow>",
+              "explanation": "L 层、N 个 token、每层 K/V 合计因子 2、H 为每 token 的 K/V 元素数总和、b 为每元素字节；忽略 block 对齐、元数据和共享。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "简化 KV cache 估算",
+              "given": "假设 L=32、每 token 每层 K/V 合计 H=4096 元素、N=1024、FP16 b=2 bytes；公式已把 K/V 因子 2 单独保留。",
+              "steps": [
+                "元素数为 2×32×1024×4096=268,435,456。",
+                "字节数为 268,435,456×2=536,870,912 bytes。",
+                "约为 512 MiB，不包括 block/metadata 和运行时预留。"
+              ],
+              "conclusion": "H 的定义是 K/V 合计前单个 K 或 V 的宽度；真实 head 维度要按模型核实，不能重复计数。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c14-overview.svg",
+            "alt": "请求流中部分序列完成退出，新请求进入持续变化的 decode batch。",
+            "caption": "连续批处理的抽象示意；不描述某框架的特定调度策略。"
+          }
+        },
+        {
+          "heading": "Shape、负载与批处理策略",
+          "paragraphs": [
+            "Prefill 的矩阵行通常与 prompt token 总数相关，decode 常为活动序列每步一个或少量新 token；这会改变 GEMM 的 M 维、attention 的 query 长度以及 KV gather 模式。连续 batch 让形状动态变化，kernel 选择、graph capture、padding 和编译缓存都可能受影响。应从实际 step trace 取 shape 分布，而非用平均 batch 代表所有 kernel。",
+            "每步吞吐可能随活动序列数增加而改善，但大批次可能增加 KV 读取、达到显存限制，或令 P99 排队恶化。基准要控制请求到达过程、提示长度、输出长度、采样参数和最大并发，报告请求级分位数与 token 吞吐。闭环客户端和开放环到达率会形成不同排队压力，应注明测试模型。"
+          ],
+          "table": {
+            "caption": "批处理指标的不同视角",
+            "headers": ["指标", "单位/边界", "可能掩盖"],
+            "rows": [
+              ["输出 token 吞吐", "token/s，说明是否含 prompt", "请求公平和 P99"],
+              ["每步 batch", "活动序列数/有效 token", "各请求长度差异"],
+              ["TTFT", "请求提交至首 token", "生成阶段间隔"],
+              ["TPOT", "输出阶段 token 间隔", "排队与首 token"]
+            ]
+          },
+          "workedExamples": [
+            {
+              "title": "有效批次吞吐",
+              "given": "某假设 decode step 有 20 个活动序列，每序列输出 1 个 token，步时 10 ms。",
+              "steps": [
+                "本步输出 20 tokens。",
+                "吞吐估算为 20/0.010=2000 tokens/s。",
+                "该值只代表该步的局部 batch 吞吐，不包含请求端到端延迟和其他阶段。"
+              ],
+              "conclusion": "仅作为算术示例；生产吞吐须按完整持续运行和到达负载测得。"
+            }
+          ],
+          "commonErrors": [
+            "把固定 batch 的 kernel microbenchmark 当连续批处理表现。",
+            "用平均 token/s 替代请求 P99 与 TTFT。",
+            "未区分输入 prompt token 和生成 token 的吞吐定义。",
+            "忽略请求到达模型影响排队。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "连续批处理请求长度与 SLO 对照",
+        "goal": "比较至少两种并发/请求长度配置下的 batch shape 分布和服务 SLO。",
+        "setup": [
+          "固定模型、服务配置和压测客户端版本。",
+          "准备至少两组并发与 prompt/output 长度分布。",
+          "声明请求到达方式、warmup 和观测指标。"
+        ],
+        "steps": [
+          "准备固定长度与混合长度两组请求。",
+          "分别运行闭环或开放环测试并标记所用模型。",
+          "采集每 step 活跃序列数、KV 占用、TTFT、TPOT 和总吞吐。",
+          "按并发和长度切片比较 P50/P99。",
+          "检查 batch 变化是否对应 kernel shape 与等待时间变化。"
+        ],
+        "acceptance": [
+          "请求量、到达率和输入输出长度分布公开。",
+          "吞吐口径明确是否含 prompt token。",
+          "没有用某个瞬时 step 代替整段服务测量。"
+        ],
+        "limitations": "压测结果只适用于所列负载和服务配置；真实线上流量漂移可能改变排队与批次结构。"
+      },
+      "exercises": [
+        {
+          "question": "12 个序列各生成 1 token，step 用时 6 ms，局部吞吐是多少？",
+          "answer": "12/0.006=2000 tokens/s，未包含完整请求和其他阶段。"
+        },
+        {
+          "question": "连续批处理下为什么 kernel 的 batch 维不能简单用并发上限代替？",
+          "answer": "请求不断完成和加入，活动集合受长度、排队、资源和调度策略影响；实际每步 batch 是动态分布，不一定达到上限。"
+        }
+      ]
+    },
+    {
+      "id": "14.3",
+      "title": "PD 分离：prefill 与 decode 的算子差异",
+      "purpose": "比较 prefill/decode 的矩阵形状、KV 访问和独立资源需求，明确 disaggregation 的迁移成本。",
+      "sections": [
+        {
+          "heading": "阶段算子特征",
+          "paragraphs": [
+            "Prefill 一次处理 prompt 的多个 token，线性层常呈现较大 M 维 GEMM，attention 计算涉及 prompt 内的 query-key 关系；实际复杂度受 causal mask、分块实现和序列长度影响。Decode 通常每条活动序列每步增加少量 query，权重读取与 KV cache 访问可能占据不同的带宽/算力比例，batching 会改变有效矩阵规模。",
+            "将 prefill 与 decode 的时间或资源画像分开测量，可以解释一个共享 GPU 为什么难以同时满足两类负载。PD 分离让独立资源池配置阶段容量，但 prompt 状态或 KV cache 转移会消耗网络、内存和调度成本。是否值得分离取决于负载比例、迁移协议、设备资源和 SLO，而非阶段名称本身。"
+          ],
+          "equations": [
+            {
+              "label": "PD 分离的总成本模型",
+              "mathml": "<mrow><mi>T</mi><mo>=</mo><msub><mi>T</mi><mi>prefill</mi></msub><mo>+</mo><msub><mi>T</mi><mi>transfer</mi></msub><mo>+</mo><msub><mi>T</mi><mi>decode</mi></msub><mo>+</mo><msub><mi>T</mi><mi>queue</mi></msub></mrow>",
+              "explanation": "串行请求级概念模型；跨请求重叠和排队需要通过端到端 trace 分析。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "迁移开销对分离收益的影响",
+              "given": "假设共享设备请求耗时 100 ms；分离后 prefill 40 ms、转移 15 ms、decode 35 ms、排队 5 ms。",
+              "steps": [
+                "分离路径总计 40+15+35+5=95 ms。",
+                "相对共享路径减少 5 ms，即 5%。",
+                "若转移开销从 15 增至 25 ms，总计变为 105 ms。"
+              ],
+              "conclusion": "演示的阶段数值不是实测；迁移开销足以反转分离收益，必须测真实负载。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c14-overview.svg",
+            "alt": "Prefill 资源池产生 KV 状态，经迁移链路到 decode 资源池继续生成。",
+            "caption": "PD 分离概念示意；KV 转移实现和协议取决于系统。"
+          }
+        },
+        {
+          "heading": "阶段比例与资源配置",
+          "paragraphs": [
+            "Prefill 和 decode 的计算/带宽特征不能仅由理论 FLOPs 断定。应记录序列长度、活动 batch、KV 长度、attention backend、dtype、并发与缓存状态，再结合硬件计数器。Kernel 估算可帮助预测转移后的局部潜力，但设备利用率、请求调度和网络迁移会决定用户真实延迟。",
+            "资源比例优化要考虑阶段排队队列：增加 prefill 卡可能降低 TTFT，却使 decode 资源不足；反之亦然。做容量规划应以请求 mix 和阶段服务时间的实测分布为输入，分别计算稳定吞吐与尾延迟，并使用同一 SLO 比较共享和分离架构。"
+          ],
+          "table": {
+            "caption": "阶段特征和测量建议",
+            "headers": ["阶段", "形状/状态变化", "关键测量"],
+            "rows": [
+              ["Prefill", "多 prompt token、KV 写入", "prompt 长度、TTFT、算子形状"],
+              ["Decode", "每步活动序列、KV 读取", "TPOT、活动 batch、KV 带宽"],
+              ["迁移", "KV/请求状态跨资源池", "字节量、迁移时延、并发"],
+              ["排队", "阶段请求积压", "队列长度、到达率、等待分位数"]
+            ]
+          },
+          "workedExamples": [
+            {
+              "title": "阶段容量的理想排队估算",
+              "given": "假设每秒到达 10 个请求，prefill 平均服务时间 40 ms，请求之间独立且资源简化为单服务台。",
+              "steps": [
+                "平均服务能力约为 1/0.040=25 requests/s。",
+                "利用率近似 10/25=0.4。",
+                "若阶段到达率增到 24 requests/s，简化利用率升至 0.96，排队可能显著放大。"
+              ],
+              "conclusion": "简化单服务台模型不预测真实 P99；只说明接近饱和时排队敏感，应实测请求分布。"
+            }
+          ],
+          "commonErrors": [
+            "把 prefill=算力、decode=带宽当成普适定律。",
+            "忽略 KV/状态转移和排队成本。",
+            "按平均服务时间配置资源而不测阶段尾部。",
+            "把理论容量吞吐等同于满足 SLO 的可持续吞吐。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "Prefill Decode 与 PD 迁移成本测量",
+        "goal": "分开采集 prefill、decode 和迁移路径的代表性数据，并比较共享与 PD 分离的端到端指标。",
+        "setup": [
+          "选择同一模型、请求集和长度分布。",
+          "记录共享与 PD 分离方案的硬件资源及调度配置。",
+          "确认 KV transfer 路径、字节口径和计时边界。"
+        ],
+        "steps": [
+          "将输入长度和输出长度分层采样。",
+          "分别测 prefill、decode 和迁移的时间与字节。",
+          "测共享部署与 PD 分离的请求 TTFT、TPOT、P99 和吞吐。",
+          "记录阶段队列、并发和 GPU/NIC 利用状态。",
+          "用同一质量和 SLO 条件判断净收益。"
+        ],
+        "acceptance": [
+          "迁移开销纳入分离方案总时间。",
+          "prefill/decode workload 与请求长度可追溯。",
+          "kernel estimates 与服务实测明确区分。"
+        ],
+        "limitations": "方案比较只对该模型、请求 mix、集群拓扑和软件版本有效。"
+      },
+      "exercises": [
+        {
+          "question": "Prefill 30 ms、KV 转移 8 ms、decode 42 ms，忽略排队时总阶段时间是多少？",
+          "answer": "30+8+42=80 ms。"
+        },
+        {
+          "question": "为什么 decode 的单 token FLOPs 少不能直接推出其服务耗时可忽略？",
+          "answer": "decode 仍需读取权重和较长 KV、重复执行多个 token 步骤，并受批次、带宽、排队和同步影响；局部 FLOPs 不等于请求总时间。"
+        }
+      ]
+    },
+    {
+      "id": "14.4",
+      "title": "投机解码、KV 压缩对算子的新要求",
+      "purpose": "把候选 token 接受率、额外验证工作和 KV 编码成本纳入性能与质量判断。",
+      "sections": [
+        {
+          "heading": "投机解码的工作量与接受率",
+          "paragraphs": [
+            "投机解码由较小 draft 模型提出一个或多个 token，再由 target 模型验证；最终输出必须符合目标解码分布所要求的算法语义。接受率受模型、数据、温度和候选长度影响。Draft 推理、target 验证、拒绝后的修正以及额外调度都是成本，不能只比较目标模型每次验证的 token 数。",
+            "验证多个候选 token 会改变 attention query shape 与 KV 读写模式，可能提升每次调用有效工作量，也可能增大临时状态和尾部。实现细节因算法和框架不同，须引用对应论文/文档并测试 exact sampling 或定义的近似质量。吞吐增益以最终接受 token 数和端到端服务测量为准。"
+          ],
+          "equations": [
+            {
+              "label": "单轮期望接受 token 数",
+              "mathml": "<mrow><mi>E</mi><mo>[</mo><mi>A</mi><mo>]</mo><mo>=</mo><munderover><mo>∑</mo><mrow><mi>j</mi><mo>=</mo><mn>1</mn></mrow><mi>m</mi></munderover><mi>P</mi><mo>(</mo><mi>A</mi><mo>≥</mo><mi>j</mi><mo>)</mo></mrow>",
+              "explanation": "A 是一轮接受的 draft token 数，m 为候选长度；需按具体算法定义是否包含 target 额外产生的 token。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "接受长度的期望值",
+              "given": "候选长度 m=3，P(A≥1)=0.8、P(A≥2)=0.5、P(A≥3)=0.25。",
+              "steps": [
+                "E[A]=0.8+0.5+0.25。",
+                "期望接受数为 1.55 tokens/轮。",
+                "该值没有扣除 draft、验证和拒绝处理耗时。"
+              ],
+              "conclusion": "接受数不能单独决定加速；分母必须是实测轮次时间和输出质量约束。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c14-overview.svg",
+            "alt": "Draft 分支产生候选 token，target 批量验证后接受前缀或回到修正路径。",
+            "caption": "投机解码的概念流程；算法细节按正式论文和框架版本核对。"
+          }
+        },
+        {
+          "heading": "KV 压缩与访问成本",
+          "paragraphs": [
+            "KV 压缩可以通过更低位表示、量化尺度、分块或选择性保留降低驻留字节；也可能引入量化/反量化、索引、额外转换 kernel 和误差。节省的显存只有在提升并发、减少分页或缓解带宽限制时才会转化为服务收益。压缩格式须说明 key/value 是否同格式、scale 粒度、舍入、累加和恢复路径。",
+            "质量验证要覆盖长上下文和注意力敏感任务，观测 logits、生成质量和崩溃/溢出情况。性能端至少测 KV 读写、压缩转换、TTFT/TPOT、吞吐和峰值内存；比较时固定上下文长度与活动序列数。理论字节节省不等同于 kernel 延迟同比缩短。"
+          ],
+          "equations": [
+            {
+              "label": "KV 理想载荷缩减比例",
+              "mathml": "<mrow><mi>r</mi><mo>=</mo><mfrac><msub><mi>b</mi><mi>compressed</mi></msub><msub><mi>b</mi><mi>base</mi></msub></mfrac></mrow>",
+              "explanation": "仅适用于相同元素数且不含 scale、元数据、padding 和临时空间；整体显存比需计入这些部分。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "KV 载荷字节的理论对比",
+              "given": "同一 KV 元素数 100,000,000，基线 FP16 2 bytes/元素，压缩码 1 byte/元素；不计任何元数据。",
+              "steps": [
+                "基线载荷为 200,000,000 bytes。",
+                "压缩载荷为 100,000,000 bytes。",
+                "理想载荷减少 50%。"
+              ],
+              "conclusion": "scale、block 对齐和运行时缓冲可能使总显存减少比例低于 50%；需实际测量。"
+            }
+          ],
+          "table": {
+            "caption": "投机/KV 优化的额外成本",
+            "headers": ["技术", "新增工作", "验收"],
+            "rows": [
+              ["投机解码", "draft、target 验证、拒绝处理", "接受率、总延迟、质量"],
+              ["KV 压缩", "scale/元数据、转换与误差", "长上下文质量、实际显存和 TPOT"],
+              ["两者组合", "候选批次与压缩 KV 访问", "组合条件下服务压测"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "投机解码或 KV 压缩端到端比较",
+        "goal": "在固定请求集上比较 baseline 与投机解码或 KV 压缩路径，并将质量、成本和 SLO 同时报告。",
+        "setup": [
+          "选择框架正式支持且文档清楚的投机或 KV 压缩实现。",
+          "固定模型、采样参数、上下文长度和硬件。",
+          "记录算法/框架版本及对应的数值质量门槛。"
+        ],
+        "steps": [
+          "保存 baseline 的请求、生成质量和阶段时延。",
+          "启用一种技术，记录候选长度/接受数或 KV 格式合同。",
+          "重复运行并统计 token/s、TTFT、TPOT、P99 和显存。",
+          "用同一质量数据集评估输出差异及任务指标。",
+          "将新增的 kernel/转换/调度工作映射到时间线。"
+        ],
+        "acceptance": [
+          "质量和服务测量采用相同输入及解码配置。",
+          "kernel 估算、内存公式与端到端结果分栏。",
+          "格式、接受率和目标 SLO 的适用范围公开。"
+        ],
+        "limitations": "收益依模型、数据、算法和上下文长度变化；单一 benchmark 不证明普遍加速。"
+      },
+      "exercises": [
+        {
+          "question": "候选长度 2，P(A≥1)=0.7、P(A≥2)=0.4，期望接受 token 数是多少？",
+          "answer": "E[A]=0.7+0.4=1.1 tokens/轮。该值不包括其他算法输出或耗时。"
+        },
+        {
+          "question": "若压缩码为 0.5 byte/元素，FP16 基线为 2 bytes/元素，理想载荷比是多少？",
+          "answer": "0.5/2=0.25，即压缩载荷为基线的 25%，理想减少 75%；元数据和对齐未计。"
+        }
+      ]
+    },
+    {
+      "id": "14.5",
+      "title": "端到端归因",
+      "purpose": "用服务请求 trace 与设备时间线联合解释吞吐和延迟，而不是只优化占比最大的 kernel 名称。",
+      "sections": [
+        {
+          "heading": "关键路径和归因证据",
+          "paragraphs": [
+            "端到端归因从请求事件和关键路径开始：排队等待、CPU 调度、模型执行、同步、数据搬运、采样及响应输出都可能串联或并行。Kernel 时间占比应按同一请求或一致负载边界计算；把并发请求中所有 kernel 累加会超过 wall-clock 时间，因此不能直接拿总和作为请求延迟。",
+            "确定候选瓶颈后，提出一个可证伪实验。例如降低 prompt 长度检验 prefill、固定输出长度隔离 decode、改变并发观察队列、关闭某一优化检查 CPU/通信开销。Profiler 会增加开销，最好先无 profiler 得到服务基线，再用窄窗口采样定位，最后回到无 profiler 验证收益。"
+          ],
+          "equations": [
+            {
+              "label": "Amdahl 定律的总体加速",
+              "mathml": "<mrow><mi>S</mi><mo>=</mo><mfrac><mn>1</mn><mrow><mo>(</mo><mn>1</mn><mo>−</mo><mi>p</mi><mo>)</mo><mo>+</mo><mfrac><mi>p</mi><mi>s</mi></mfrac></mrow></mfrac></mrow>",
+              "explanation": "p 为可优化部分比例、s 为该部分加速比；假设其他部分不变且无额外成本。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "优化 kernel 的 Amdahl 上限",
+              "given": "某假设请求延迟中 kernel 占 60%，kernel 加速 2 倍，其余路径不变。",
+              "steps": [
+                "p=0.6、s=2。",
+                "整体加速 S=1/[(1−0.6)+0.6/2]=1/0.7≈1.429。",
+                "总延迟理想降至原来的 70%，即改善约 30%。"
+              ],
+              "conclusion": "真实服务可能因批次变化、排队和资源争用而偏离该模型，应端到端复测。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c14-overview.svg",
+            "alt": "请求时间线上标注排队、CPU、GPU kernel、同步与响应，各区段连接关键路径。",
+            "caption": "归因用概念时间线；区域比例不代表任何实测。"
+          }
+        },
+        {
+          "heading": "从 kernel 表到系统解释",
+          "paragraphs": [
+            "Top kernel 表能说明采样期间设备时间花在哪里，却不能解释同一请求的等待关系。Kernel 可能并发、重复、服务多个请求或由于 profiler replay 被放大；需结合调用栈、shape、stream 和 request trace。将 kernel 时间映射到模型算子也要确认融合后命名和编译生成路径。",
+            "每项优化需依序验证数值正确性、kernel 局部变化、模型时延/显存变化、服务吞吐和 SLO。若局部 kernel 时间下降而端到端无变化，可能被非关键路径遮蔽、引入调度开销或系统负载改变。真实归因结论应附反例和未解释项，而非仅保留有利图表。"
+          ],
+          "table": {
+            "caption": "归因层次",
+            "headers": ["层次", "证据", "不能独立证明"],
+            "rows": [
+              ["Kernel", "设备时间、shape、计数器", "服务收益"],
+              ["模型", "单请求模型阶段时间", "生产排队和网络"],
+              ["服务", "请求分位数、吞吐、错误率", "具体硬件瓶颈"],
+              ["系统", "时间线与资源竞争", "未经验证的因果关系"]
+            ]
+          },
+          "workedExamples": [
+            {
+              "title": "Top kernel 时间占比",
+              "given": "一次无并发模型窗口中 3 个 kernel 时间为 4、3、1 ms，窗口总 wall time 10 ms。",
+              "steps": [
+                "三者合计 8 ms。",
+                "Top kernel 占比为 4/10=40%。",
+                "剩余 2 ms 可能是其他 kernel、同步或空档，需 trace 分类。"
+              ],
+              "conclusion": "仅在本题无并发和窗口边界假设下可直接相加；真实并发窗口应沿关键路径计算。"
+            }
+          ],
+          "commonErrors": [
+            "按 profiler 的累计 kernel time 直接当 wall time。",
+            "忽略 profiler 插桩与 replay 扰动。",
+            "只优化耗时最长但不在关键路径上的 kernel。",
+            "局部性能提升后不回归服务 SLO。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "Kernel 到服务 SLO 的端到端归因",
+        "goal": "对一项服务优化建立“局部 kernel—请求阶段—端到端”证据链。",
+        "setup": [
+          "准备可重复的服务负载和请求分布。",
+          "保存未优化与候选配置，固定模型及质量门槛。",
+          "准备请求 trace、系统 profiler 和服务级计时工具。"
+        ],
+        "steps": [
+          "先测无 profiler 的请求基线和服务 SLO。",
+          "采集一段有 request id 的系统/模型时间线。",
+          "定位关键路径并挑选一个可证伪瓶颈假设。",
+          "实施或切换候选路径，分别测 kernel、模型和服务。",
+          "解释局部与整体变化不一致之处。"
+        ],
+        "acceptance": [
+          "同一工作负载和质量门槛下对比。",
+          "无 profiler 服务压测确认最终结果。",
+          "归因证据包含关键路径与未解释区间。"
+        ],
+        "limitations": "线上请求分布与压测不同会改变瓶颈；Profiler 的设备开销需独立评估。"
+      },
+      "exercises": [
+        {
+          "question": "某路径 40% 可优化部分加速 3 倍，整体理论加速是多少？",
+          "answer": "S=1/[(1−0.4)+0.4/3]=1/0.7333≈1.364。"
+        },
+        {
+          "question": "为何并发服务中 kernel 累计时间可大于一次请求 wall-clock？",
+          "answer": "累计值可能跨多个请求或并发 stream 求和，多个 kernel 在时间上重叠；请求 wall-clock 沿单个请求关键路径而非所有工作时间求和。"
+        }
+      ]
+    },
+    {
+      "id": "14.6",
+      "title": "服务指标：P50 / P99 / 吞吐 / 单位成本",
+      "purpose": "定义可复现的服务 SLO 和效率口径，区分设备估算、微基准与线上观测。",
+      "sections": [
+        {
+          "heading": "分位数、吞吐与负载定义",
+          "paragraphs": [
+            "P50 描述中位请求，P99 描述尾部样本，但两者只有在明确请求总体和采样边界后才有意义。报告 TTFT、TPOT、总请求时延、错误率及超时率时，应写出请求到达模型、prompt/output 长度、并发、warmup 和样本数。尾部样本会受排队、批次和资源抖动影响，平均值无法代替 P99。",
+            "吞吐可按请求/s、输入 token/s 或输出 token/s 报告，三者不能互换。使用 tokens/s 时必须说明是否只计输出、是否包括被拒绝投机 token、是否按成功响应统计。服务容量是在指定质量与 SLO 下可持续达到的有效吞吐，而非 GPU 理论峰值或 kernel microbenchmark。"
+          ],
+          "equations": [
+            {
+              "label": "成功输出 token 吞吐",
+              "mathml": "<mrow><mi>X</mi><mo>=</mo><mfrac><msub><mi>N</mi><mi>successful output tokens</mi></msub><mi>Δt</mi></mfrac></mrow>",
+              "explanation": "统计窗口 Δt 和成功请求定义需明确；不要把失败/重试策略隐藏在分子之外。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "按成功输出计算吞吐",
+              "given": "60 秒窗口内完成 120 个成功请求，平均每个成功输出 100 token；不计失败请求 token。",
+              "steps": [
+                "成功输出 token 总量为 120×100=12,000。",
+                "吞吐为 12,000/60=200 output tokens/s。",
+                "若另有失败请求，需单独报告失败率和重试策略。"
+              ],
+              "conclusion": "算例口径只统计成功输出；它不是某 serving engine 的实测基准。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c14-overview.svg",
+            "alt": "服务 SLO 面板连接请求 P50/P99、吞吐、错误率与资源成本指标。",
+            "caption": "指标关系示意；图中没有任何目标服务的实测数值。"
+          },
+          "table": {
+            "caption": "服务指标的定义模板",
+            "headers": ["指标", "定义要点", "不能替代"],
+            "rows": [
+              ["TTFT P99", "首 token 边界与请求分布", "TPOT 或总时延"],
+              ["TPOT", "生成 token 间隔的统计规则", "请求 TTFT"],
+              ["输出 tokens/s", "成功输出 token/时间", "请求/s"],
+              ["单位成本", "账期费用/有效输出量", "理论 kernel 峰值"]
+            ]
+          }
+        },
+        {
+          "heading": "成本、资源和上线门槛",
+          "paragraphs": [
+            "单位成本可按账期内实际费用除以成功输出 token 数；费用包括 GPU 租赁或折旧、主机、网络、存储、冗余和运维口径。若吞吐是线上实测，它已反映观测到的并发利用率，不应再重复乘一次利用率折扣。若使用理论满载吞吐作估算，则需显式设利用率与可用率并做敏感性分析。",
+            "SLO 优化应在相同质量和工作负载下比较。高吞吐但 P99 超标或错误率升高，不是合格容量；低延迟但硬件成本暴增也需说明服务目标。上线门槛包括质量、延迟分位数、吞吐、错误率、资源 headroom 和回滚策略。服务指标是端到端实测，不得用 kernel 估算或官方峰值代替。"
+          ],
+          "equations": [
+            {
+              "label": "单位 token 成本",
+              "mathml": "<mrow><mi>C</mi><mo>=</mo><mfrac><msub><mi>Cost</mi><mi>period</mi></msub><msub><mi>N</mi><mi>successful output tokens</mi></msub></mfrac></mrow>",
+              "explanation": "Cost 与 token 数必须覆盖同一账期、同一服务边界；输出 token 定义需注明成功与重试策略。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "单位成本复算",
+              "given": "同一月服务总成本 12,000 货币单位，产生 6,000,000 个成功输出 token。",
+              "steps": [
+                "单位 token 成本为 12,000/6,000,000=0.002 货币单位/token。",
+                "若成本不变而有效 token 数减半，单位成本将翻倍。",
+                "必须确认成本已覆盖同一服务边界和账期。"
+              ],
+              "conclusion": "数字只是单位换算示例，不是任何云服务的价格或部署数据。"
+            }
+          ],
+          "commonErrors": [
+            "将 kernel microbenchmark 的 tokens/s 当作服务吞吐。",
+            "报告 P99 却不说明样本数和请求分布。",
+            "对实测有效吞吐再次乘利用率，重复折扣。",
+            "把成本分子与 token 分母取自不同账期或不同服务范围。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "端到端 SLO 与单位成本核算",
+        "goal": "建立带 SLO 门槛的端到端压测与单位成本计算。",
+        "setup": [
+          "准备生产代表性请求分布和压测客户端。",
+          "定义 TTFT/TPOT、P50/P99、吞吐及错误率口径。",
+          "对齐账期成本与成功输出 token 统计边界，并固定服务配置。"
+        ],
+        "steps": [
+          "预先写明 P50/P99、错误率、吞吐和质量 SLO。",
+          "运行具有明确到达率、并发和长度分布的压测。",
+          "按成功请求统计 TTFT、TPOT、总时延和 token 吞吐。",
+          "核对账期成本与成功 token 总量是否边界一致。",
+          "与 kernel 估算、设备微基准分开展示并检查是否重复利用率修正。"
+        ],
+        "acceptance": [
+          "P50/P99 对应具体指标、样本数和负载模型。",
+          "服务 SLO 来自端到端测量。",
+          "单位成本使用同一账期和成功输出 token 口径。"
+        ],
+        "limitations": "结果不能外推到不同请求分布、价格、模型质量或拓扑；流量变化需重新压测。"
+      },
+      "exercises": [
+        {
+          "question": "10 分钟内有 30,000 个成功输出 token，按本章定义吞吐是多少 output tokens/s？",
+          "answer": "10 分钟=600 秒；30,000/600=50 output tokens/s。"
+        },
+        {
+          "question": "设备微基准估算 10,000 tokens/s，能否据此宣称满足 P99=1 秒的服务 SLO？",
+          "answer": "不能。微基准不包含请求排队、真实长度分布、调度、网络、错误率和服务尾延迟；必须在端到端负载下测 P99。"
+        }
+      ]
+    }
+  ],
+  "chapterProject": {
+    "title": "综合项目：推理服务端到端归因与 SLO 验收",
+    "deliverables": [
+      "vLLM/SGLang 等所用引擎的确切版本、backend、调度和模型配置。",
+      "请求分布、到达率、prompt/output 长度、并发和成功/失败规则。",
+      "请求阶段 trace、代表性 kernel 时间线和 Top10 kernel 占比表。",
+      "P50/P99、TTFT、TPOT、吞吐、错误率和质量门槛的端到端结果。",
+      "单位成本计算，并明确实测吞吐是否已包含利用率。",
+      "将 measured SLO、kernel estimate 和理论上界分开陈述。"
+    ],
+    "rubric": [
+      ["工作负载可复现", "20%", "长度、到达率和配置完整。"],
+      ["端到端 SLO", "25%", "请求分位数与质量门槛同口径。"],
+      ["归因证据", "25%", "请求 trace 与 GPU 时间线互相印证。"],
+      ["成本口径", "15%", "账期和有效输出 token 一致。"],
+      ["诚实性", "15%", "测量、估计和理论上界明确区分。"]
+    ]
+  },
+  "references": [
+    {
+      "title": "vLLM Documentation",
+      "url": "https://docs.vllm.ai/",
+      "use": "vLLM serving、调度、KV cache 与配置说明；核对所部署版本。"
+    },
+    {
+      "title": "SGLang Documentation",
+      "url": "https://docs.sglang.ai/",
+      "use": "SGLang serving/runtime、RadixAttention 与部署说明；以版本文档为准。"
+    },
+    {
+      "title": "Kwon et al., Efficient Memory Management for Large Language Model Serving with PagedAttention",
+      "url": "https://arxiv.org/abs/2309.06180",
+      "use": "PagedAttention 与 KV cache 管理的研究背景。"
+    },
+    {
+      "title": "Leviathan et al., Fast Inference from Transformers via Speculative Decoding",
+      "url": "https://arxiv.org/abs/2211.17192",
+      "use": "投机解码算法的研究背景。"
+    },
+    {
+      "title": "PyTorch Profiler documentation",
+      "url": "https://pytorch.org/docs/stable/profiler.html",
+      "use": "PyTorch profiler 活动和 trace 的采集说明；评估 profiler 对运行的扰动。"
+    }
+  ],
+  "editorialNote": "本文示例数值均为明确假设下的算术教学，不是 serving benchmark。P50/P99、吞吐、单位成本和任何 SLO 结论必须由真实端到端工作负载测得；kernel estimate 不代表服务表现。"
+}

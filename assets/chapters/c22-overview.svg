@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" role="img" aria-labelledby="title desc">
+<title id="title">算子适配三层实操</title><desc id="desc">框架插件、厂商算子库和自写kernel依次升级，箭头回到上一层或fallback，每层包含精度、性能和维护门。</desc>
+<rect width="960" height="540" fill="#10131a"/><g font-family="sans-serif" fill="#eef3ff" text-anchor="middle">
+<text x="480" y="42" font-size="26" font-weight="700">算子适配三层与证据门</text>
+<g stroke="#4ade80" stroke-width="3"><rect x="80" y="100" width="230" height="230" rx="18" fill="#171d29"/><rect x="365" y="100" width="230" height="230" rx="18" fill="#171d29"/><rect x="650" y="100" width="230" height="230" rx="18" fill="#171d29"/></g>
+<g fill="#4ade80" font-size="21" font-weight="700"><text x="195" y="150">第一层</text><text x="480" y="150">第二层</text><text x="765" y="150">第三层</text></g>
+<g fill="#eef3ff" font-size="17"><text x="195" y="205">框架插件</text><text x="195" y="238">torch_npu / musa / mlu</text><text x="480" y="205">厂商算子库</text><text x="480" y="238">布局 · workspace · 精度</text><text x="765" y="205">自写kernel</text><text x="765" y="238">资源 · 编译器 · profiler</text></g>
+<path d="M310 215H365M595 215H650" stroke="#94a3b8" stroke-width="4" marker-end="url(#a)"/>
+<defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8z" fill="#94a3b8"/></marker></defs>
+<text x="480" y="390" font-size="19">每层通过：参考精度 → 单算子 diff → 逐层 → 端到端</text>
+<text x="480" y="430" font-size="18">且记录 fallback、版本、owner 和峰值口径</text>
+<text x="480" y="500" font-size="17" fill="#f472b6">证据不足时升级；满足门槛时停止，不用追求最底层实现</text>
+</g></svg>

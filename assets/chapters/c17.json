@@ -1,0 +1,733 @@
+{
+  "schemaVersion": 1,
+  "chapterId": "c17",
+  "title": "Autograd 深水区",
+  "subtitle": "从反向依赖和保存张量出发，建立自定义梯度、FakeTensor、注册算子与重计算的可验证模型。",
+  "estimatedStudyHours": 6,
+  "readingGuide": "按 17.1 的张量生命周期建立显存账本；在 17.2 用一阶与二阶梯度测试自定义 Function；17.3–17.4 将实现接入现代 torch.library 路径及 FakeTensor；最后用 17.5 比较保留激活、重计算和 checkpoint。本文 API 以 PyTorch 2.7 官方版本文档及 v2.7.1 源码为准；不要把实验性功能或内部实现细节当作稳定承诺。",
+  "outcomes": [
+    "解释动态 autograd 图、saved tensors 与张量存活期如何共同决定训练显存。",
+    "实现并验证 autograd.Function 的 forward/backward，说明 double backward 所需条件。",
+    "区分 torch.library 中算子实现、fake/meta 行为与 autograd 注册的职责。",
+    "说明 FakeTensor 执行的是元数据传播而非设备数值计算，并诊断不支持的元数据操作。",
+    "用计算成本、激活大小、重算依赖和 RNG/副作用约束评估 checkpoint 取舍。"
+  ],
+  "prerequisites": [
+    "掌握链式法则、Jacobian-vector product 与常见张量算子梯度。",
+    "理解 PyTorch eager autograd 的 requires_grad、grad_fn 与 backward。",
+    "了解 schema、Dispatcher 和 custom op 基本概念；可先读 c16。"
+  ],
+  "roadmap": [
+    [
+      "1 · 生命周期",
+      "标出 saved tensors 的大小、别名和释放时点。"
+    ],
+    [
+      "2 · 梯度",
+      "实现 backward，并验证一阶、高阶和广播行为。"
+    ],
+    [
+      "3 · 注册",
+      "分开实现 kernel、fake 元数据和 autograd 公式。"
+    ],
+    [
+      "4 · 元数据",
+      "确认 FakeTensor 不读实际数值且输出布局一致。"
+    ],
+    [
+      "5 · 取舍",
+      "对比 checkpoint 的峰值、重算时间与数值语义。"
+    ]
+  ],
+  "resources": [],
+  "notation": [
+    [
+      "MiB / GiB",
+      "MiB=2^20 bytes，GiB=2^30 bytes；GB 表示十进制 10^9 bytes。"
+    ],
+    [
+      "host / device time",
+      "host 为 CPU wall-clock；device time 为已完成 CUDA event 边界内区间，二者不可混用。"
+    ],
+    [
+      "alias / mutation",
+      "schema 中的别名和可变性按算子可观察语义理解，不等同于 Python 对象身份。"
+    ],
+    [
+      "教学算例",
+      "示例数字均为代数推导或显式假设，不是目标 GPU 实测 benchmark。"
+    ]
+  ],
+  "sections": [
+    {
+      "id": "17.1",
+      "title": "计算图与 saved tensors 的显存成本",
+      "purpose": "按张量元素数和 dtype 估算保存载荷，再结合图生命周期与别名判断哪些存储会同时影响峰值。",
+      "sections": [
+        {
+          "heading": "反向图保存的是什么",
+          "paragraphs": [
+            "eager autograd 会为需要梯度的计算建立节点，并让反向节点保存计算梯度所需的张量或上下文。以 y=x² 为例，梯度 2x 需要前向的 x；若将 x 保存至 backward，显存占用随 x 的元素数和 dtype 字节数增长。并非所有前向中间值都必须保存，具体由梯度公式和实现决定。",
+            "张量对象引用计数与底层 storage 生命周期并不总是一一对应。view 可能让一个小张量保活整个大 storage；反向节点还可能保存压缩表示或额外元数据。显存诊断要结合张量 shape、dtype、storage、保存者和释放时点，不能只把 Python 局部变量列表当作完整账本。",
+            "反向通常在梯度计算完成后释放不再需要的图状态；`retain_graph=True` 会延长图保留期，`create_graph=True` 则为梯度计算构造可微图，二者目的不同。重复 backward、梯度累积、异常引用和闭包捕获都会改变峰值。先固定训练循环与生命周期，再解释分配器统计。 `saved_tensors_hooks` 可在保存与取回时拦截张量，用于观测、压缩或搬移策略；hook 必须保证解包结果在值、设备、dtype 和可微语义上满足 backward 需要。压缩会带来误差，CPU offload 带来传输和同步成本。hook 不是能自动消除显存占用的开关。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c17-overview.svg",
+            "alt": "前向算子产生并保存激活供反向使用；checkpoint 分支表示反向期间重算前向区域。 重点看前向保存值如何跨越到 backward，并影响张量存活期。",
+            "caption": "保存量和释放时点取决于具体梯度实现；图示不表示所有前向中间值都会保留。"
+          },
+          "equations": [
+            {
+              "label": "张量逻辑载荷",
+              "mathml": "<mrow><mi>B</mi><mo>=</mo><mi>n</mi><mo>×</mo><mi>b</mi></mrow>",
+              "explanation": "n 为元素数，b 为每元素字节数，B 单位 byte；不包含 allocator 与其他存储开销。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "FP16 保存张量载荷",
+              "given": "保存张量含 2,097,152 个 FP16 元素；按每元素 2 bytes，1 MiB=2²⁰ bytes。",
+              "steps": [
+                "逻辑载荷=2,097,152×2=4,194,304 bytes。",
+                "换算为 MiB：4,194,304/1,048,576=4 MiB。",
+                "不包含 storage 对齐、其他张量或 allocator 开销。"
+              ],
+              "conclusion": "该 FP16 张量的逻辑载荷为 4 MiB；它不是 allocator 保留量，也不包括由 view 保活的额外 storage 或其他活跃值。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "从张量字节数估算激活峰值",
+              "paragraphs": [
+                "单个 dense 张量的逻辑字节数可由元素数乘每元素字节数估计；例如 FP16 元素通常占 2 bytes，FP32 占 4 bytes。这个估算不包含 allocator rounding、别名、临时工作区、梯度、参数、优化器状态和通信 buffer，因此只能作为激活账本中的一项。",
+                "峰值不是所有前向激活大小的简单总和：不同张量存活区间可能重叠，也可能被复用；checkpoint 会缩短部分激活的存活期，但重算期间会重新产生临时值。对逐层网络画出 allocate/save/backward/free 时间线，比把整个模型中间张量无差别累加更接近真实峰值。",
+                "PyTorch 的已分配、保留和设备总量是不同口径。活跃张量对应 allocated；allocator 管理的缓存块构成 reserved；设备侧还可能有其他进程、上下文和库工作区。将 Python tensor 字节和 `memory_reserved` 相加会重复计算。报告必须注明来源和时间点。 要定位显存黑洞，先做一次稳定的单步训练，记录 forward、backward、optimizer 前后峰值，再用 saved-tensor hook 或 profiler 观察候选激活。改变 batch、序列长度或 checkpoint 区域后复测同一边界。不要根据一个 `nvidia-smi` 采样点推断某层精确占用。"
+              ],
+              "commonErrors": [
+                "把逻辑张量字节直接等同于 allocator 或设备物理占用。",
+                "误认为 retain_graph 与 create_graph 是相同操作。",
+                "看到小 view 就认为它只保活小片存储。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "把逻辑张量字节直接等同于 allocator 或设备物理占用。",
+        "误认为 retain_graph 与 create_graph 是相同操作。",
+        "看到小 view 就认为它只保活小片存储。"
+      ],
+      "lab": {
+        "title": "实验 17.1：验证计算图与 saved tensors 的显存成本",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证计算图与 saved tensors 的显存成本的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "一个含 2,097,152 个 FP16 元素的保存张量，逻辑载荷是多少 MiB？假设 1 MiB=2²⁰ bytes。",
+          "answer": "元素载荷为 2,097,152×2=4,194,304 bytes；除以 1,048,576 得 4 MiB。该值不包括 storage padding、其他张量或 allocator 块。"
+        },
+        {
+          "question": "同一层的两个输出各 4 MiB，但 backward 生命周期完全不重叠。它们必然贡献 8 MiB 的峰值吗？",
+          "answer": "不必然。若第一个已释放后第二个才分配，二者逻辑总量为 8 MiB，但同时存活贡献可低于 8 MiB。应根据分配与释放时间线判断，并将梯度、临时值与 allocator 行为单独计入。"
+        }
+      ]
+    },
+    {
+      "id": "17.2",
+      "title": "autograd.Function 的正确写法（含 double backward）",
+      "purpose": "从 forward 输入顺序推导 backward 返回值，并以解析的一阶、二阶导数检验自定义 Function 的可微边界。",
+      "sections": [
+        {
+          "heading": "前向与反向必须是一组契约",
+          "paragraphs": [
+            "`torch.autograd.Function` 将自定义前向与反向公式连接到 autograd。`forward` 计算输出并可通过 `ctx` 保存 backward 所需信息；`backward` 接收每个输出的上游梯度，并返回与每个前向输入位置对应的梯度或 `None`。参数数量和返回位置必须严格匹配。",
+            "保存张量优先使用 `ctx.save_for_backward`，再由 backward 通过 `ctx.saved_tensors` 取回；非 Tensor 元数据可存到 ctx 属性。保存不必要的整组输入会放大显存压力，保存可由输出或较小统计量恢复的信息有时能节省内存，但需比较重算成本与数值稳定性。",
+            "以 y=x² 为例，forward 返回 x²，backward 对输入返回 2x·grad_y。若 forward 在自定义 Function 内以不可微方式执行，二阶梯度能否继续传播取决于 backward 中使用的运算及保存内容；需要高阶梯度时，应按官方规则保存所需张量并避免把 backward 所依赖的信息从图中切断。 不可微分的输入、多个输出、非 Tensor 参数、广播和复杂视图都会增加返回规则。对 broadcast 输入，梯度须沿广播维求和；对原地更新还需遵守版本计数与 mutation 约束。使用 `gradcheck` 的 double 精度输入做数值梯度比较，并为不支持的 dtype/布局明确限制。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c17-overview.svg",
+            "alt": "前向算子产生并保存激活供反向使用；checkpoint 分支表示反向期间重算前向区域。 重点看 backward 对前向依赖的消费；图示不替代一阶或高阶梯度公式。",
+            "caption": "图只显示反向依赖，不承诺 double backward；高阶可微性需对目标 Function 单独验证。"
+          },
+          "equations": [
+            {
+              "label": "立方函数导数",
+              "mathml": "<mrow><mi>f</mi><mo>(</mo><mi>x</mi><mo>)</mo><mo>=</mo><msup><mi>x</mi><mn>3</mn></msup><mo>,</mo><mspace width=\"0.5em\"/><msup><mi>f</mi><mo>′</mo></msup><mo>(</mo><mi>x</mi><mo>)</mo><mo>=</mo><mn>3</mn><msup><mi>x</mi><mn>2</mn></msup></mrow>",
+              "explanation": "实数标量示例；二阶导数为 6x。张量实现还需正确传播上游梯度并考虑广播。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "立方函数的一阶与二阶梯度",
+              "given": "f(x)=x³，在 x=2；上游梯度 g=0.5，假设实数算术且 g 对 x 为常数。",
+              "steps": [
+                "f′(x)=3x²，因此 f′(2)=12。",
+                "输入梯度为 g·f′(2)=0.5×12=6。",
+                "f″(2)=6×2=12；double backward 还要求实现中的依赖保留可微。"
+              ],
+              "conclusion": "在实数模型和常量上游梯度 g=0.5 下，一阶输入梯度为 6、二阶导数为 12；实际 double backward 仍取决于 backward 实现保留的可微依赖。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "一阶、二阶梯度和验证",
+              "paragraphs": [
+                "对 f(x)=x³，解析一阶导数为 3x²、二阶导数为 6x。测试时先对多个非零点比对一阶梯度，再对一阶梯度求导；只验证一个常数或只执行一次 backward，无法发现保存张量、广播和高阶图的问题。",
+                "有限差分会受步长和浮点舍入影响，`gradcheck` 默认检查范围也不是任意 dtype 的性能测试。测试输入应避免不可导点、饱和区和严重病态区域；对 complex、稀疏或低精度支持，应依据 API 实际能力单独验证。",
+                "自定义 Function 的 backward 应严格按上游 gradient 传播，并处理 `None` 与未参与梯度的输入。调用 `ctx.set_materialize_grads(False)` 会改变未使用输出梯度的表现，只有在实现正确处理 None 时才应使用。对多输出函数要一一对应输出 cotangent。 现代 `torch.library` 自定义算子可用 `torch.library.register_autograd` 关联梯度公式；它与 Function 是不同注册路径。若算子必须由 Dispatcher/compile 看见，优先使用 library operator 的 schema、fake 和 autograd 配套注册，而不是将 Python Function 误认为设备算子 schema。"
+              ],
+              "commonErrors": [
+                "backward 的返回项数量或顺序与 forward 输入不匹配。",
+                "只验证一阶梯度，却宣称支持 double backward。",
+                "广播输入梯度未沿扩展维求和。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "backward 的返回项数量或顺序与 forward 输入不匹配。",
+        "只验证一阶梯度，却宣称支持 double backward。",
+        "广播输入梯度未沿扩展维求和。"
+      ],
+      "lab": {
+        "title": "实验 17.2：验证autograd.Function 的正确写法（含 double backward）",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证autograd.Function 的正确写法（含 double backward）的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "f(x)=x³，在 x=2、上游梯度为 0.5 时，一阶输入梯度与二阶导数分别是多少？",
+          "answer": "f'(2)=3×2²=12；输入梯度为 12×0.5=6。二阶导数 f''(2)=6×2=12。若再对输入梯度求导，需考虑上游梯度保持常数这一假设。"
+        },
+        {
+          "question": "输入向量 x 长度 4 与标量 b 相加，L=sum(x+b)。分别求 dL/dx 与 dL/db。",
+          "answer": "逐元素 dL/dx_i=1，因此梯度为 [1,1,1,1]；标量 b 被广播 4 次，故 dL/db=4。自定义 backward 必须对广播维累加。"
+        }
+      ]
+    },
+    {
+      "id": "17.3",
+      "title": "torch.library 现代注册路径",
+      "purpose": "明确 torch.library 中设备实现、fake/meta 与梯度注册各自承担的责任，避免把一次注册误当成完整可编译算子。",
+      "sections": [
+        {
+          "heading": "schema、kernel、fake 与 autograd 分工",
+          "paragraphs": [
+            "PyTorch 2.7 的 `torch.library` 提供公开的自定义算子注册接口；`custom_op` 路径可声明 schema 并实现指定设备 kernel，`register_fake` 提供 fake/meta 执行所需的元数据行为，`register_autograd` 则声明梯度公式。这几部分各自解决不同问题，不会因注册了 CUDA kernel 就自动拥有另外两种能力。",
+            "设备实现应满足 schema 与设备输入约束，不应暗中迁移张量或在 fake 路径做实际数值计算。fake 实现根据输入的 shape、stride、dtype、device 等元信息推导输出元信息；它不能依赖读取 GPU 张量值。autograd setup 可保存 backward 所需张量或元数据，梯度实现仍需遵守输入/输出顺序。",
+            "使用 `Library.define`/`impl` 的底层注册接口时，应确保 namespace、operator schema、dispatch key 和生命周期使用正确；Python custom_op API 更便于声明式注册。两条路径的具体签名与可用参数应查 PyTorch 2.7 `torch.library` 版本文档，避免从 nightly 文档复制新参数。 要让算子进入编译图，调用处必须是真正的 dispatcher-visible operator，而非任意 Python helper。第三方设备实现需要该设备 backend 的注册；没有注册时不能假设系统自动找到自定义 kernel。建议在 CPU 参考实现、目标设备实现、fake 行为和梯度四层分别写小测试。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c17-overview.svg",
+            "alt": "前向算子产生并保存激活供反向使用；checkpoint 分支表示反向期间重算前向区域。 重点看真实 kernel、Fake/meta 和 Autograd 三个独立注册面。",
+            "caption": "注册边界并不自动生成公式；kernel、fake 输出及梯度需使用相同算子契约逐项核对。"
+          },
+          "equations": [
+            {
+              "label": "算子元数据映射",
+              "mathml": "<mrow><mi>meta</mi><mo>:</mo><mo>(</mo><mi>shape</mi><mo>,</mo><mi>dtype</mi><mo>,</mo><mi>stride</mi><mo>)</mo><mo>→</mo><mo>(</mo><mi>shape</mi><mo>′</mo><mo>,</mo><mi>dtype</mi><mo>′</mo><mo>,</mo><mi>stride</mi><mo>′</mo><mo>)</mo></mrow>",
+              "explanation": "元数据实现不读取输入数值，也不证明真实 kernel 的数值正确。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "输出元数据载荷核对",
+              "given": "custom op 输出 shape=(8,16)、dtype=FP32；每元素 4 bytes，仅计算逻辑载荷。",
+              "steps": [
+                "元素数=8×16=128。",
+                "逻辑载荷=128×4=512 bytes。",
+                "fake 实现可推导该元数据，不能验证 128 个输出值。"
+              ],
+              "conclusion": "输出逻辑载荷为 512 bytes；fake 路径只推导元数据，不能凭该计算验证 kernel 产生的数值。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "兼容性与注册错误诊断",
+              "paragraphs": [
+                "schema 的 namespace 与名称共同标识算子，注册冲突、函数签名不匹配或遗漏设备实现都可能在 import 或首次调用时失败。测试中清楚记录导入顺序与模块生命周期；动态卸载注册可能导致重复注册或状态污染，不宜把交互式 notebook 的残留当成干净进程行为。",
+                "opaque custom op 的边界是编译器通常不能任意窥视其内部计算，因此融合与代数简化机会有限；它换来的是受控调用边界。若可由原生 PyTorch 算子组合准确表达且性能足够，复合实现可能有更好的可移植性；若依赖外部 kernel，则应显式权衡 opaque 边界与自定义实现收益。",
+                "对输入支持范围要写明 device、dtype、layout、shape constraints、别名与 mutation。对不支持输入尽早报错，避免错误结果或 CPU fallback。版本升级时运行注册测试，并查对应版本 torch.library 文档及 API 变化；C++ 扩展还要考虑 ABI 和重新编译。 compile 测试不能只断言 `torch.compile(fn)` 返回对象。应执行前向、反向和动态 shape 样例，启用 fullgraph 作为可选严格验收，再检查日志和 graph trace，确认调用被捕获且没有静默落回 Python。"
+              ],
+              "commonErrors": [
+                "只有设备 kernel，没有 fake 实现就假定 Dynamo 一定能推断元数据。",
+                "把自定义 Python 函数误认为已注册的 dispatcher operator。",
+                "认为 register_autograd 会自动生成正确的梯度。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "只有设备 kernel，没有 fake 实现就假定 Dynamo 一定能推断元数据。",
+        "把自定义 Python 函数误认为已注册的 dispatcher operator。",
+        "认为 register_autograd 会自动生成正确的梯度。"
+      ],
+      "lab": {
+        "title": "实验 17.3：验证torch.library 现代注册路径",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证torch.library 现代注册路径的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "一个输出有 8×16 个 FP32 元素，逻辑载荷是多少？若 fake 实现仅按元数据推导，它能否验证这些数值内容？",
+          "answer": "输出有 128 个元素，载荷为 128×4=512 bytes。fake 实现可推导 shape/dtype 等元数据，不能验证输出数值；数值正确性必须由真实 kernel 测试。"
+        },
+        {
+          "question": "自定义算子有 3 个 Tensor 输入，只有第 1、3 个需要梯度。backward 应返回几个位置？",
+          "answer": "应返回 3 个与输入位置对应的结果；第 2 个位置可返回 None。返回项数和位置需与 forward 输入一致，包含非 Tensor 参数时也要遵守 Function/API 对应规则。"
+        }
+      ]
+    },
+    {
+      "id": "17.4",
+      "title": "FakeTensor 与 meta device",
+      "purpose": "用数据依赖输出长度说明 FakeTensor 的元数据边界，并设计真实路径与 fake 路径的一致性检查。",
+      "sections": [
+        {
+          "heading": "以元数据执行而不是伪造数值",
+          "paragraphs": [
+            "FakeTensor 让算子在不实际运行设备 kernel 的情况下模拟张量元数据行为，通常用于编译追踪、shape 推导和验证图结构。它可以保留类似 device、dtype、shape、stride、storage offset 的抽象信息，但不会提供可用于真实数值计算的 GPU 数据。",
+            "meta device 张量同样承载元数据而不分配常规设备数据存储。两者相关但不能在所有 API、设备别名或编译流程中简单视作同一对象。FakeTensor 的行为由 PyTorch fake tensor mode 与算子实现共同决定；具体 2.7 支持范围应参照官方文档和目标版本测试。",
+            "fake kernel 或 `register_fake` 应根据输入元数据构造合理输出，并检查会影响输出形状的约束。例如卷积输出维度依赖 stride、padding、dilation 和 kernel size；如果公式错误，compile 可能以错误 shape 捕获图，而 eager 真实 kernel 仍看似正常。 若输出 shape 依赖输入的实际数值（如依据 GPU 内容决定动态长度），纯元数据无法给出精确结果，需要设计可编译语义、显式上界/动态表示或将该区域留在图外。不能在 fake 实现中把输入拷回 CPU 读取内容，这会破坏假执行目的并触发设备同步。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c17-overview.svg",
+            "alt": "前向算子产生并保存激活供反向使用；checkpoint 分支表示反向期间重算前向区域。 重点看 Fake/meta 属于元数据路径，而非设备数值执行。",
+            "caption": "FakeTensor 传播元数据但不提供实际数值；依赖数据内容的动态输出需要另行设计。"
+          },
+          "equations": [
+            {
+              "label": "元数据不能决定数据依赖输出",
+              "mathml": "<mrow><mi>k</mi><mo>=</mo><mo>|</mo><mo>{</mo><mi>i</mi><mo>:</mo><msub><mi>x</mi><mi>i</mi></msub><mo>≠</mo><mn>0</mn><mo>}</mo><mo>|</mo><mo>,</mo><mspace width=\"0.5em\"/><mn>0</mn><mo>≤</mo><mi>k</mi><mo>≤</mo><mi>n</mi></mrow>",
+              "explanation": "输出元素数 k 依赖 x 的数据值，输入元数据只给出 n，不能推出精确 k。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "依赖数据值的输出长度",
+              "given": "输入 shape=(1000,)，输出为 nonzero(x) 的索引；元数据只给出输入长度，不给具体元素值。",
+              "steps": [
+                "输入有 1000 个位置。",
+                "若非零元素数为 k，则输出长度为 k，且仅能由数据确定 0≤k≤1000。",
+                "shape 信息无法确定 k 的精确值，fake 实现不能读取 x 来补足。"
+              ],
+              "conclusion": "k 只能由数据内容确定且满足 0≤k≤1000；仅知输入 shape 无法得出精确 nonzero 个数，fake 路径不应读取输入值。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "Fake 覆盖率与诊断",
+              "paragraphs": [
+                "不是每个算子都天然有正确 fake 行为。编译路径遇到 fake tensor 错误时，先确认算子是否有 fake/meta 实现、输出 metadata 是否正确，以及是否非法访问真实数据。错误栈可能出现在追踪阶段，不意味着设备 kernel 执行失败。",
+                "对 view 输出要正确表达 stride、storage/alias 约束；仅返回一个 shape 相同的连续 fake tensor，可能与真实实现不同。若自定义算子产生不规则 layout、多个别名输出或符号维度，需在 FakeTensor 和真实路径做等价元数据测试。",
+                "动态 shape 使用符号尺寸时，不能随意把 SymInt 转成普通 Python int 或执行依赖数值的分支，否则会丢失符号关系或触发 guard。具体可用的符号表达与算术以 PyTorch 2.7 版本 API 为准，尽量沿用原生 shape 运算并覆盖多个尺寸。 验收时对同一组输入分别执行真实 eager 与 fake 路径，比较输出个数、shape、dtype、device、stride 和 alias/mutation 语义；然后执行 compile 测试。元数据匹配不证明数值正确，数值正确也不证明 fake 路径可捕获。"
+              ],
+              "commonErrors": [
+                "把 FakeTensor 当作值为零的真实张量。",
+                "fake 输出 shape 正确就认为真实数值实现正确。",
+                "忽略输出 stride/别名导致 compile 与 eager 语义分歧。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "把 FakeTensor 当作值为零的真实张量。",
+        "fake 输出 shape 正确就认为真实数值实现正确。",
+        "忽略输出 stride/别名导致 compile 与 eager 语义分歧。"
+      ],
+      "lab": {
+        "title": "实验 17.4：验证FakeTensor 与 meta device",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证FakeTensor 与 meta device的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "某 fake 输入代表 shape=(5, 7) 的 FP32 张量。它的逻辑元素数和载荷大小各是多少？",
+          "answer": "元素数为 5×7=35；按 FP32 每元素 4 bytes，逻辑载荷为 140 bytes。FakeTensor 本身不因此实际分配这 140 bytes 的设备数据存储。"
+        },
+        {
+          "question": "一个算子输出长度为输入非零元素个数，输入 shape=(1000,)；仅有 FakeTensor 元数据能否确定精确输出长度？",
+          "answer": "不能，非零元素数量取决于输入数据值，而非 shape 元数据。算子需提供可编译的动态输出语义/上界，或将该数据依赖操作置于图外，并明确其同步与性能影响。"
+        }
+      ]
+    },
+    {
+      "id": "17.5",
+      "title": "重计算与 checkpoint 的算子级决策",
+      "purpose": "将候选 checkpoint 区域的激活载荷、额外重算时间与生命周期放在同一账本中比较。",
+      "sections": [
+        {
+          "heading": "用计算换取存储",
+          "paragraphs": [
+            "activation checkpointing 在反向期间重新执行选定前向区域，以减少必须长期保留的激活。对一个区域，收益取决于原本保留的激活字节、该区域重算的算术代价、额外临时峰值和反向调度；不能仅凭层数或张量总大小决定是否值得。",
+            "应把候选区间看作时间—存储权衡：低成本且产生大量激活的函数通常更适合重算；昂贵矩阵乘、含外部状态或副作用的代码则需要更谨慎。重算可以改变峰值时刻，即使最终释放字节很多，也可能在 backward 的某一短区间重新抬高峰值。",
+            "PyTorch `torch.utils.checkpoint` 的具体 API、默认参数和 RNG 处理行为以 2.7 文档为准。checkpoint 区域在重算时应产生与原 forward 一致的语义；随机数状态需要按 API 规则处理，外部可变状态、设备迁移和数据依赖副作用都可能破坏一致性。 saved_tensors_hooks 的压缩/offload、checkpoint、算子融合和更改激活 dtype 是不同手段。压缩可能引入误差，offload 消耗互连带宽，checkpoint 增加算力；用统一的准确率容差、训练步时间和峰值分配测量比较。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c17-overview.svg",
+            "alt": "前向算子产生并保存激活供反向使用；checkpoint 分支表示反向期间重算前向区域。 重点看 checkpoint 以反向时重算前向换取较少长期保存。",
+            "caption": "重算可能改变峰值时刻；节省量与额外时间应按实际生命周期和训练测量确定。"
+          },
+          "equations": [
+            {
+              "label": "重算的账面存储差",
+              "mathml": "<mrow><mi>ΔM</mi><mo>=</mo><msub><mi>M</mi><mi>saved</mi></msub><mo>−</mo><msub><mi>M</mi><mi>recomputed peak</mi></msub></mrow>",
+              "explanation": "只在相同峰值时刻和不重叠假设下用于初步估算；实际峰值需测量生命周期。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "重算带来的账面变化",
+              "given": "四个候选区域各保存 96 MiB 激活，按题设假设活跃区间可加且各重算增加 18 ms/step。",
+              "steps": [
+                "账面保存量合计=4×96=384 MiB。",
+                "重算时间增量=4×18=72 ms/step。",
+                "峰值释放量未必是 384 MiB，需结合同时存活时间测量。"
+              ],
+              "conclusion": "按题设简单相加得到 384 MiB 账面激活和 72 ms/step 重算成本；真实峰值取决于各区间的同时存活关系，不一定线性对应。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "估算重算 break-even",
+              "paragraphs": [
+                "可先用简单账本比较保存的逻辑字节和重算 FLOPs，但这不能直接换算成运行时间：设备计算吞吐、内存层级、并发、launch 数和编译融合都会影响实际结果。估算适合筛选候选，再用相同批次、随机种子和同步边界的实验确认。",
+                "若 checkpoint 区域有一次昂贵算子与许多廉价逐元素算子，完整重放可能重复昂贵部分。可调整区域边界，将廉价段纳入重算、昂贵段保留必要状态；但过细切分会增加 Python/launch 开销和调度复杂度。",
+                "训练显存还包括参数、梯度、优化器状态、通信桶和临时工作区。checkpoint 能减少一部分激活，不会自动解决其他组成项；若 OOM 来自优化器状态或 graph pool，应先定位根因再选择策略。 实验报告至少列 baseline/checkpoint 的峰值 allocated、reserved、step time、loss/梯度一致性和重编译情况。测量多步预热后的相同稳态步骤，另列初始化阶段；对随机算子确认 RNG 状态和重算一致性。"
+              ],
+              "commonErrors": [
+                "认为重计算一定减少设备的 reserved 数值。",
+                "对含随机行为的区域不检查 RNG 状态一致性。",
+                "只报告显存降低，不报告训练步时间与数值差异。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "认为重计算一定减少设备的 reserved 数值。",
+        "对含随机行为的区域不检查 RNG 状态一致性。",
+        "只报告显存降低，不报告训练步时间与数值差异。"
+      ],
+      "lab": {
+        "title": "实验 17.5：验证重计算与 checkpoint 的算子级决策",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证重计算与 checkpoint 的算子级决策的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "某 checkpoint 保存 96 MiB 激活，重算区域经测量增加 18 ms/步。若将 4 个独立区域都这样处理，按简单加和预计释放多少激活、增加多少时间？",
+          "answer": "若存活区间不重叠且可加和，账面释放约 4×96=384 MiB，重算增量约 4×18=72 ms/步。真实峰值不一定线性相加，需看生命周期与并行。"
+        },
+        {
+          "question": "baseline 峰值 allocated 12.0 GiB，checkpoint 后 10.5 GiB，step 时间从 80 ms 到 92 ms。计算变化比例。",
+          "answer": "allocated 减少 1.5/12=12.5%；时间增加 12/80=15%。这是给定实验的比较，不说明 reserved 或设备总占用同比下降；还需做数值正确性和多次采样。"
+        }
+      ]
+    }
+  ],
+  "chapterProject": {
+    "title": "项目：为 Autograd 深水区 建立可复现验收包",
+    "goal": "交付一个最小算子/工作负载和可重跑验收包，将接口契约、正确性、元数据与运行路径分别验证。",
+    "deliverables": [
+      "定义精确算子语义、版本范围、输入支持表和至少一个明确不支持的条件。",
+      "提供 CPU/参考结果及目标实现；适用时提供 schema、fake/meta 与 autograd 注册。",
+      "提供正常、边界、梯度/compile 或时序/内存测试，并保存原始 trace 或断言输出。",
+      "报告版本、运行命令、shape/dtype/stride、单位、统计边界与局限。"
+    ],
+    "rubric": [
+      [
+        "正确性与单位",
+        "30%",
+        "公式、元数据、数值与边界行为可复算。"
+      ],
+      [
+        "路径证据",
+        "25%",
+        "dispatch、fake/gradient、trace 或内存依据可核验。"
+      ],
+      [
+        "版本与兼容",
+        "20%",
+        "明确 PyTorch/设备版本及支持、不支持组合。"
+      ],
+      [
+        "复现质量",
+        "15%",
+        "干净进程可按命令重跑，原始证据完整。"
+      ],
+      [
+        "结论边界",
+        "10%",
+        "区分假设、实测与未验证事项，不虚报性能。"
+      ]
+    ]
+  },
+  "references": [
+    {
+      "title": "PyTorch 2.7: torch.autograd.Function",
+      "url": "https://docs.pytorch.org/docs/2.7/autograd.html#torch.autograd.Function",
+      "version": "2.7",
+      "use": "用于核对 2.7 版本 API 或实现细节。"
+    },
+    {
+      "title": "PyTorch 2.7: torch.library",
+      "url": "https://docs.pytorch.org/docs/2.7/library.html",
+      "version": "2.7",
+      "use": "用于核对 2.7 版本 API 或实现细节。"
+    },
+    {
+      "title": "PyTorch 2.7: FakeTensor documentation",
+      "url": "https://docs.pytorch.org/docs/2.7/library.html#torch.library.register_fake",
+      "version": "2.7",
+      "use": "用于核对 2.7 版本 API 或实现细节。"
+    },
+    {
+      "title": "PyTorch 2.7: Activation checkpointing",
+      "url": "https://docs.pytorch.org/docs/2.7/checkpoint.html",
+      "version": "2.7",
+      "use": "用于核对 2.7 版本 API 或实现细节。"
+    },
+    {
+      "title": "PyTorch v2.7.1 autograd source",
+      "url": "https://github.com/pytorch/pytorch/tree/v2.7.1/torch/csrc/autograd",
+      "version": "v2.7.1",
+      "use": "用于核对 v2.7.1 版本 API 或实现细节。"
+    }
+  ],
+  "editorialNote": "本章为工程教材内容。PyTorch 的公开 API 以标注的 2.7 文档为准，Dispatcher、编译器与运行时的内部细节以 v2.7.1 对应源码为版本锚点；后续版本可能变化。示例数字均为可复算的教学假设，不声称任何设备实测结果。"
+}

@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 760" role="img" aria-labelledby="title desc">
+  <title id="title">Roofline 模型的拐点与向量加法示例</title>
+  <desc id="desc">对数坐标上的带宽斜线和计算平台构成 Roofline。示例峰值为 60 TFLOP/s、带宽为 1.5 TB/s，拐点算术强度为 40 FLOP/byte；FP32 向量加法的理想逻辑强度为十二分之一 FLOP/byte，模型上界约 0.125 TFLOP/s。全部数字为教学假设，不是设备测量。</desc>
+  <defs>
+    <linearGradient id="background" x2="0" y2="1">
+      <stop stop-color="#f8fbff"/>
+      <stop offset="1" stop-color="#edf3fb"/>
+    </linearGradient>
+    <style>
+      text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;fill:#17324d}
+      .title{font-size:27px;font-weight:700}
+      .label{font-size:17px;font-weight:650}
+      .small{font-size:14px;fill:#52697f}
+      .grid{stroke:#d3dfeb;stroke-width:1}
+      .axis{stroke:#314e69;stroke-width:2}
+      .roof{stroke:#157b9b;stroke-width:5;fill:none;stroke-linejoin:round}
+      .dash{stroke:#c58a27;stroke-width:2;stroke-dasharray:7 6}
+      .point{fill:#bf5a38;stroke:#fff;stroke-width:3}
+    </style>
+  </defs>
+  <rect width="1280" height="760" fill="url(#background)"/>
+  <text x="54" y="52" class="title">Roofline：先求拐点，再提出瓶颈假设</text>
+  <text x="54" y="82" class="small">教学模型：Ppeak = 60 TFLOP/s，带宽 = 1.5 TB/s；不对应任何特定 GPU</text>
+
+  <rect x="150" y="120" width="930" height="500" fill="#fff" stroke="#a9bbcc"/>
+  <g class="grid">
+    <path d="M150 620H1080M150 495H1080M150 370H1080M150 245H1080M150 120H1080"/>
+    <path d="M150 120V620M336 120V620M522 120V620M708 120V620M894 120V620M1080 120V620"/>
+  </g>
+  <path class="axis" d="M150 620H1090M150 630V110"/>
+  <g class="small" text-anchor="end">
+    <text x="137" y="625">0.01</text>
+    <text x="137" y="500">0.1</text>
+    <text x="137" y="375">1</text>
+    <text x="137" y="250">10</text>
+    <text x="137" y="125">100</text>
+  </g>
+  <g class="small" text-anchor="middle">
+    <text x="150" y="650">0.01</text>
+    <text x="336" y="650">0.1</text>
+    <text x="522" y="650">1</text>
+    <text x="708" y="650">10</text>
+    <text x="820" y="650">40</text>
+    <text x="894" y="650">100</text>
+    <text x="1080" y="650">1000</text>
+  </g>
+  <text x="610" y="690" class="label" text-anchor="middle">算术强度 AI（FLOP/byte，对数坐标）</text>
+  <text x="42" y="370" class="label" text-anchor="middle" transform="rotate(-90 42 370)">性能上界（TFLOP/s，对数坐标）</text>
+
+  <path class="roof" d="M150 598L820 148L1080 148"/>
+  <path class="dash" d="M820 120V620"/>
+  <circle class="point" cx="321" cy="483" r="9"/>
+  <path d="M330 478L390 442" stroke="#bf5a38" stroke-width="2"/>
+  <rect x="390" y="395" width="315" height="76" rx="9" fill="#fff4ed" stroke="#d89176"/>
+  <text x="407" y="424" class="label">FP32 AXPY 理想逻辑 AI = 1/12</text>
+  <text x="407" y="450" class="small">带宽屋顶约 0.125 TFLOP/s；非实测值</text>
+
+  <path d="M820 148L865 140" stroke="#c58a27" stroke-width="2"/>
+  <rect x="865" y="105" width="310" height="70" rx="9" fill="#fff8e9" stroke="#d4ae62"/>
+  <text x="882" y="134" class="label">拐点 AI* = Ppeak / BW = 40</text>
+  <text x="882" y="158" class="small">左侧受带宽上界约束；右侧受算力上界约束</text>
+
+  <rect x="54" y="710" width="1170" height="34" rx="8" fill="#e4edf7"/>
+  <text x="70" y="733" class="small">模型只给出上界：物理流量层级、有效计算峰值、工作集、launch 与依赖必须分别核验；离曲线较远时先检查测量口径和未建模瓶颈。</text>
+</svg>

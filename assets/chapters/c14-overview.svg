@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 410" role="img" aria-labelledby="title desc">
+  <title id="title">推理系统阶段、请求指标与资源路径</title>
+  <desc id="desc">请求经过排队和调度、prefill、重复 decode、采样与响应；示意标出 KV cache、可选 draft 验证、PD 迁移，以及端到端 SLO 观察。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#64748b"/></marker>
+    <style>
+      .b{fill:#f8fafc;stroke:#64748b;stroke-width:2;rx:11}.p{fill:#eff6ff;stroke:#2563eb;stroke-width:2;rx:11}
+      .kv{fill:#f5f3ff;stroke:#7c3aed;stroke-width:2;rx:11}.slo{fill:#ecfdf5;stroke:#059669;stroke-width:2;rx:11}
+      .t{font:600 16px sans-serif;fill:#0f172a}.s{font:13px sans-serif;fill:#334155}.a{stroke:#64748b;stroke-width:2.3;fill:none;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="980" height="410" fill="#fff"/>
+  <text x="28" y="34" class="t">请求路径：局部 kernel 时间是系统 SLO 的一部分，而非全部</text>
+  <rect x="30" y="104" width="116" height="72" class="b"/><text x="88" y="134" text-anchor="middle" class="t">请求队列</text><text x="88" y="157" text-anchor="middle" class="s">TTFT 等待</text>
+  <rect x="184" y="104" width="126" height="72" class="p"/><text x="247" y="134" text-anchor="middle" class="t">Prefill</text><text x="247" y="157" text-anchor="middle" class="s">prompt tokens</text>
+  <rect x="354" y="104" width="128" height="72" class="kv"/><text x="418" y="134" text-anchor="middle" class="t">KV cache</text><text x="418" y="157" text-anchor="middle" class="s">读 / 写 / 管理</text>
+  <rect x="526" y="104" width="130" height="72" class="p"/><text x="591" y="134" text-anchor="middle" class="t">Decode</text><text x="591" y="157" text-anchor="middle" class="s">逐步生成</text>
+  <rect x="700" y="104" width="120" height="72" class="b"/><text x="760" y="134" text-anchor="middle" class="t">采样</text><text x="760" y="157" text-anchor="middle" class="s">响应构造</text>
+  <rect x="862" y="104" width="92" height="72" class="slo"/><text x="908" y="134" text-anchor="middle" class="t">客户端</text><text x="908" y="157" text-anchor="middle" class="s">SLO</text>
+  <path d="M146 140 H176" class="a"/><path d="M310 140 H346" class="a"/><path d="M482 140 H518" class="a"/><path d="M656 140 H692" class="a"/><path d="M820 140 H854" class="a"/>
+  <path d="M575 193 C546 240 379 240 360 193" class="a"/><text x="468" y="253" text-anchor="middle" class="s">decode step 与 KV 访问重复</text>
+  <rect x="218" y="293" width="226" height="64" class="b"/><text x="331" y="319" text-anchor="middle" class="t">可选 PD 状态迁移</text><text x="331" y="341" text-anchor="middle" class="s">prefill → decode 资源池</text>
+  <rect x="563" y="293" width="238" height="64" class="slo"/><text x="682" y="319" text-anchor="middle" class="t">测量：P50 / P99 / tokens/s</text><text x="682" y="341" text-anchor="middle" class="s">端到端请求，而非 kernel estimate</text>
+  <path d="M310 176 C310 233 331 250 331 285" class="a"/><path d="M444 325 H555" class="a"/>
+</svg>

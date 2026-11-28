@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 560" role="img" aria-labelledby="title desc">
+  <title id="title">有效 token 单位成本的核算边界</title>
+  <desc id="desc">同一统计周期内，设备、主机网络、能源设施和运维冗余成本构成分子；满足质量和延迟 SLO 的有效输出 token 构成分母。模型吞吐预测需显式考虑利用率，实测周期吞吐已包含实际闲置影响。</desc>
+  <defs>
+    <style>
+      text{font-family:Inter,"Segoe UI",sans-serif;fill:#e2eaf7}
+      .muted{fill:#a8b7cc;font-size:17px}
+      .cost{fill:#15263a;stroke:#38bdf8;stroke-width:2}
+      .token{fill:#10352f;stroke:#35d8b2;stroke-width:2}
+      .arrow{stroke:#8da2bf;stroke-width:3;fill:none}
+      .rule{stroke:#71839e;stroke-width:2}
+    </style>
+  </defs>
+  <rect width="1280" height="560" rx="26" fill="#0b1220"/>
+  <text x="58" y="58" font-size="28" font-weight="700">成本比较的关键：分子与分母来自同一服务边界</text>
+  <g transform="translate(90 110)">
+    <rect class="cost" width="440" height="230" rx="22"/>
+    <text x="28" y="47" fill="#7dd3fc" font-size="20" font-weight="700">周期总成本 · 分子</text>
+    <text class="muted" x="34" y="92"><tspan x="34">GPU / 加速器卡时</tspan><tspan x="34" dy="34">CPU、主机内存与网络</tspan><tspan x="34" dy="34">能源、机房与许可</tspan><tspan x="34" dy="34">冗余容量、故障与运维</tspan></text>
+    <path class="arrow" d="M455 115H570"/><path d="M560 105L575 115L560 125" fill="none" stroke="#8da2bf" stroke-width="3"/>
+    <rect class="token" x="595" width="440" height="230" rx="22"/>
+    <text x="625" y="47" fill="#5eead4" font-size="20" font-weight="700">有效输出 token · 分母</text>
+    <text class="muted" x="629" y="92"><tspan x="629">同一统计周期内完成</tspan><tspan x="629" dy="34">成功且通过质量门</tspan><tspan x="629" dy="34">满足延迟 / 错误率 SLO</tspan><tspan x="629" dy="34">输入与输出 token 分开记账</tspan></text>
+  </g>
+  <path class="rule" d="M275 380H1005"/>
+  <text x="640" y="420" text-anchor="middle" font-size="22" font-weight="700">每百万有效输出 token 成本 = 周期总成本 ÷ 有效输出 token × 10⁶</text>
+  <rect x="145" y="455" width="990" height="68" rx="16" fill="#241f35" stroke="#a78bfa"/>
+  <text x="640" y="483" text-anchor="middle" font-size="16" fill="#ddd6fe">若使用满载容量预测：吞吐 × 计划利用率；若使用线上实测吞吐或周期账单，</text>
+  <text x="640" y="507" text-anchor="middle" font-size="16" fill="#ddd6fe">空闲和低利用率已在分子/分母体现，不要再次修正利用率。</text>
+</svg>

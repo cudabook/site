@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" role="img" aria-labelledby="title desc">
+  <title id="title">MoE 路由、专家计算与合并</title>
+  <desc id="desc">token 经 router 选择 top-k 专家，dispatch 按专家聚合并携带 token 索引和门控权重，专家执行不同大小的矩阵乘，combine 按原 token 索引加权合并。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#64748b"/></marker>
+    <style>
+      .b{fill:#f8fafc;stroke:#64748b;stroke-width:2;rx:12}.r{fill:#fff7ed;stroke:#ea580c;stroke-width:2;rx:12}
+      .e{fill:#eff6ff;stroke:#2563eb;stroke-width:2;rx:12}.c{fill:#ecfdf5;stroke:#059669;stroke-width:2;rx:12}
+      .t{font:600 17px sans-serif;fill:#0f172a}.s{font:14px sans-serif;fill:#334155}
+      .a{stroke:#64748b;stroke-width:2.5;fill:none;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="960" height="400" fill="#fff"/>
+  <text x="32" y="36" class="t">一次 MoE layer：assignment 是 token-expert 对</text>
+  <rect x="35" y="133" width="142" height="92" class="b"/>
+  <text x="106" y="169" text-anchor="middle" class="t">Token 行</text>
+  <text x="106" y="196" text-anchor="middle" class="s">T × d</text>
+  <rect x="232" y="133" width="142" height="92" class="r"/>
+  <text x="303" y="169" text-anchor="middle" class="t">Router</text>
+  <text x="303" y="196" text-anchor="middle" class="s">top-k + weight</text>
+  <rect x="427" y="133" width="154" height="92" class="b"/>
+  <text x="504" y="169" text-anchor="middle" class="t">Dispatch</text>
+  <text x="504" y="196" text-anchor="middle" class="s">expert / token id</text>
+  <rect x="641" y="76" width="132" height="76" class="e"/>
+  <text x="707" y="108" text-anchor="middle" class="t">专家 1</text>
+  <text x="707" y="132" text-anchor="middle" class="s">n₁ × d</text>
+  <rect x="641" y="184" width="132" height="76" class="e"/>
+  <text x="707" y="216" text-anchor="middle" class="t">专家 2</text>
+  <text x="707" y="240" text-anchor="middle" class="s">n₂ × d</text>
+  <rect x="817" y="133" width="112" height="92" class="c"/>
+  <text x="873" y="169" text-anchor="middle" class="t">Combine</text>
+  <text x="873" y="196" text-anchor="middle" class="s">加权归并</text>
+  <path d="M177 179 H224" class="a"/><path d="M374 179 H419" class="a"/>
+  <path d="M581 158 C603 158 608 114 633 114" class="a"/>
+  <path d="M581 200 C603 200 608 222 633 222" class="a"/>
+  <path d="M773 114 C794 114 797 157 809 157" class="a"/>
+  <path d="M773 222 C794 222 797 198 809 198" class="a"/>
+  <text x="36" y="329" class="s">nₑ 可不同：Σₑ nₑ = T·k（无丢弃时）。不同专家的矩阵形状和负载可能不均。</text>
+  <text x="36" y="356" class="s">跨 rank dispatch/combine 还需声明专家映射、远端 assignment 与 collective 数据单位。</text>
+</svg>

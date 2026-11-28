@@ -1,0 +1,131 @@
+{
+  "schemaVersion": 1,
+  "chapterId": "c03",
+  "title": "驱动与运行时",
+  "subtitle": "把 API 调用、设备上下文、队列执行、内存分配和错误传播放进同一条可观测的时间线。",
+  "estimatedStudyHours": 5,
+  "readingGuide": "先区分 Runtime API、Driver API 和用户态库的责任边界，再研究上下文、进程与异步 stream；随后拆分分配、事件计时和错误处理。CUDA API 的同步行为可能取决于具体 API、默认流模式、设备和版本，本章要求以精确版本文档及实测验证，而不依靠口诀。",
+  "outcomes": [
+    "说明 CUDA Runtime 与 Driver API 的抽象层和常见使用边界。",
+    "解释上下文与进程初始化顺序，避免在 fork 子进程中继承已初始化 GPU 状态。",
+    "分析 stream 的有序执行、跨流依赖和 API 可能引入的同步点。",
+    "评估设备分配、内存池与复用策略的成本和生命周期。",
+    "正确使用 CUDA event 与 host wall-clock，分离提交时间和设备完成时间。",
+    "建立检查 API 错误、定位异步错误和管理多厂商运行时的诊断流程。"
+  ],
+  "prerequisites": [
+    "具备 C/C++ 基础，理解进程、线程、指针、异步任务和毫秒/微秒单位。",
+    "了解 GPU kernel launch 与 host/device 数据位置的基本概念。",
+    "实验建议使用可用 NVIDIA GPU、与驱动匹配的 CUDA Toolkit；跨厂商章节以官方对应版本资料为准。"
+  ],
+  "roadmap": [
+    ["1 · API 边界","区分 Runtime、Driver、库和应用责任。"],
+    ["2 · 执行上下文","理解初始化、进程边界、stream 和同步。"],
+    ["3 · 资源生命周期","管理显存分配、缓存池和事件。"],
+    ["4 · 诊断与兼容","定位异步错误并核实不同厂商栈的精确版本。"]
+  ],
+  "notation": [
+    ["Runtime API","CUDA Runtime 的高层 C++ API，常由 cudart 提供；具体依赖与版本按工具链核实。"],
+    ["Driver API","CUDA Driver 的底层接口，常显式操作 context、module、stream 等资源。"],
+    ["stream","GPU 工作队列及其有序关系；跨 stream 的依赖需明确建立。"],
+    ["event","记录设备时间线中的事件，可用于设备侧依赖与时间差测量。"],
+    ["T_host","host 观测的墙钟时间，包含所选边界内的 CPU、排队、等待等成本。"],
+    ["T_device","CUDA event 等设备时间线机制测量的时间；不等于请求端到端时间。"]
+  ],
+  "sections": [
+    {
+      "id":"3.1","title":"Runtime API 与 Driver API 的分工","purpose":"识别高层封装和底层设备控制之间的责任边界，避免把 API 层级误作执行性能结论。",
+      "sections":[
+        {"heading":"3.1.1 Runtime 的抽象与依赖","paragraphs":["CUDA Runtime API 提供设备选择、内存操作、kernel launch、stream/event 等常用接口，减少应用管理底层对象的工作。编译和链接通常会把 Runtime 接入应用；静态/动态链接形式、初始化行为和依赖部署应以对应 CUDA Toolkit 文档与构建产物为准。","Runtime API 的便利不代表每次调用都会同步，也不代表它必然比 Driver API 慢。函数是否可能等待、错误如何返回及资源何时释放，应查具体函数条目。性能比较需隔离初始化、设备选择、首次分配和 kernel 执行，不能仅按 API 名称推断开销。"]},
+        {"heading":"3.1.2 Driver API 与组合使用","paragraphs":["Driver API 提供显式 context、module、function、stream 等控制能力，适合需要动态加载模块、管理多个 context 或由框架/运行时控制设备对象的场景。显式能力也带来更多生命周期和错误处理责任，必须保证每个资源在正确 context 下创建、使用和销毁。","Runtime 与 Driver 可在同一应用中配合，但互操作涉及当前 context、主上下文及设备关联等规则。不要把一个 API 创建的句柄随意交给另一个层级；应遵照互操作文档，并在多线程/多设备场景验证当前 context 与调用线程的关系。"]},
+        {"heading":"3.1.3 从 API 调用到账户成本","paragraphs":["一次 C++ API 调用的 host 耗时可能包含参数检查、锁、内存分配、驱动交互和同步；kernel 设备时间则由设备队列执行。要测调用开销，定义起止边界并避免将首次 context 初始化与稳态调用混在一起。","若应用通过框架或库调用 CUDA，额外 dispatcher、allocator 和图捕获可能参与路径。可以从最小 Driver/Runtime 样例建立基线，再逐层添加框架，但最终优化目标应是实际应用端到端时间。"]}],
+      "equations":[{"label":"分段时间账本","mathml":"<mrow><msub><mi>T</mi><mi>total</mi></msub><mo>=</mo><msub><mi>T</mi><mi>host</mi></msub><mo>+</mo><msub><mi>T</mi><mi>queue</mi></msub><mo>+</mo><msub><mi>T</mi><mi>device</mi></msub><mo>+</mo><msub><mi>T</mi><mi>wait</mi></msub></mrow>","explanation":"只有在分段互不重叠时才可直接相加；真实异步流程可能并发，需用 trace 归因。"}],
+      "workedExamples":[{"title":"明确一次端到端调用的计时边界","given":"练习设置：host 初始化与提交 0.30 ms，队列等待/依赖 0.10 ms，设备执行 0.04 ms，主机显式等待 0.02 ms；假设这些区间串行且不重叠。","steps":["串行总时间=0.30+0.10+0.04+0.02=0.46 ms。","仅设备 event 若包围 kernel，可能报告约 0.04 ms，而不是 0.46 ms。","实际边界是否重叠须用 timeline 核验，题设仅作分段演算。"],"conclusion":"对外报告的时间必须写明观察者和端点。"}],
+      "table":{"caption":"API 分层检查","headers":["问题","Runtime 路径","Driver 路径"],"rows":[["对象管理","较多默认封装","context/module 等显式管理"],["调用契约","以具体 Runtime 函数文档为准","以具体 Driver 函数文档为准"],["混用","遵守互操作规则","确认当前 context 与资源所属"],["性能诊断","分离初始化和执行","分离 context 管理与执行"]]},
+      "figure":{"src":"assets/chapters/c03-overview.svg","alt":"从应用经 Runtime 或 Driver 到 stream、设备执行及事件观测的调用路径图。","caption":"接口层级是概念边界，不代表固定调用时间或同步语义。"},
+      "lab":{"title":"实验 3.1：比较 API 边界和执行边界","goal":"分别测量 host 调用、设备执行和显式等待的观察范围。","setup":["准备可用 CUDA Toolkit 与一个无副作用的简单 kernel。","查阅并记录目标 Toolkit 的 Runtime、Driver 对应 API 文档版本。"],"steps":["构建最小 Runtime 示例，记录初始化、launch、event 和同步位置。","若环境允许，构建等价 Driver API 示例并记录 context/module 生命周期。","分别用 host 单调时钟和 CUDA event 采集，明确计时包围的操作。","首次运行与预热后的稳态运行分开保存，不混算统计量。","使用时间线工具确认 host enqueue、设备执行及等待段是否重叠。"],"acceptance":["API 调用的错误码在每一步检查。","报告分别列 host wall-clock 与 event 时间并解释差异。","Driver/Runtime 混用只依据对应版本互操作文档。"],"limitations":"初始化、驱动和系统状态会显著影响调用路径；结果不能当作 API 的跨设备固定延迟。"},
+      "exercises":[{"question":"Runtime 与 Driver API 哪一个必然更快？","answer":"没有脱离调用路径和边界的必然答案。需比较相同工作、初始化/等待口径和目标版本，并检查 API 是否触发额外工作。"},{"question":"一个 kernel event 时间为 30 μs，应用 host 总时间为 400 μs，能否认定 API 慢 370 μs？","answer":"不能。差值可能包含初始化、排队、其他设备工作、数据准备或不同端点；需要时间线分段并确认两项测量边界一致。"}]
+    },
+    {
+      "id":"3.2","title":"上下文与多进程：fork 之后 CUDA 为何挂","purpose":"理解进程与 CUDA 初始化状态的关系，建立安全的多进程 GPU 启动顺序。",
+      "sections":[
+        {"heading":"3.2.1 CUDA context 与资源归属","paragraphs":["CUDA context 关联设备状态、地址空间与已加载资源。Runtime 常通过其管理模型为进程提供设备访问；Driver API 可显式创建 context。具体上下文共享与当前上下文规则由 CUDA 版本和 API 定义，应用需确认线程当前绑定的 context 与 kernel/资源所属一致。","初始化 GPU 后，驱动和用户态库可能持有线程、锁、文件描述符或后台状态。fork 复制的是进程内存快照，不会把内核驱动或硬件队列复制成独立一致副本；子进程继续使用继承状态可能挂起、报错或行为不可预测。"]},
+        {"heading":"3.2.2 fork 与 spawn 的启动策略","paragraphs":["稳健做法是避免在父进程初始化 CUDA 后再 fork 子进程执行 GPU 工作。采用 spawn/exec 新进程，或确保 fork 发生在任何 CUDA 初始化之前；框架的 multiprocessing 具体限制要查精确版本文档。不能凭“某 API 尚未显式调用”判断 GPU 尚未初始化，因为导入模块或设备查询也可能触发初始化。","子进程应自行发现设备、初始化运行时并创建自己的资源。若多个进程竞争同一 GPU，还需评估显存隔离、调度、MPS 或服务容器机制；这些功能的适用范围、限制和部署语义必须按 NVIDIA 当前文档确认。"]},
+        {"heading":"3.2.3 多线程和当前设备","paragraphs":["一个进程多个 host thread 可提交 GPU 工作，但当前 device/context 状态、默认流以及框架对象的线程安全契约需单独核实。把设备选择作为线程局部/进程级状态来推断前，应查 API 文档并在多线程测试中验证。","跨线程交接资源时，要同步 CPU 访问和 GPU stream 依赖；host mutex 不能自动等待 GPU 完成，CUDA event 也不能替代所有主机对象生命周期管理。将内存释放、流销毁和进程退出顺序画成资源图有助于发现竞态。"]}],
+      "equations":[{"label":"多进程设备资源账本","mathml":"<mrow><msub><mi>M</mi><mi>total</mi></msub><mo>=</mo><munderover><mo>∑</mo><mrow><mi>p</mi><mo>=</mo><mn>1</mn></mrow><mi>P</mi></munderover><msub><mi>M</mi><mi>p</mi></msub></mrow>","explanation":"各进程显存占用合计仅是容量账本；共享、池化或驱动保留量须按具体机制解释。"}],
+      "workedExamples":[{"title":"进程显存预算","given":"假设 3 个独立 worker 每个持有 2.5 GiB 显存，另有 1.0 GiB 模型共享/服务开销；忽略 allocator 碎片和驱动保留。","steps":["worker 显存合计=3×2.5=7.5 GiB。","总预算估算=7.5+1.0=8.5 GiB。","该值不是设备实际用量；需测 allocator、缓存和进程共享情况。"],"conclusion":"多进程设计应按每个进程生命周期和实际统计验证容量。"}],
+      "commonErrors":["在 CUDA 已初始化的父进程中 fork 后直接使用继承对象。","把“子进程可见 GPU”当作“资源和 context 一定有效”。","以 host 锁代替设备 stream/event 同步。"],
+      "figure":{"src":"assets/chapters/c03-overview.svg","alt":"父进程在 GPU 初始化前创建子进程，子进程各自初始化设备的安全流程示意。","caption":"多进程启动规则依 CUDA/框架版本；实际程序遵循相应官方文档。"},
+      "lab":{"title":"实验 3.2：比较 fork 与独立进程初始化","goal":"验证进程创建时机如何影响 CUDA 初始化和设备资源生命周期。","setup":["在隔离测试机运行，不要在生产服务中复现可能挂起的进程模式。","使用 Python multiprocessing 或小型 C++ 程序，记录 CUDA/框架版本。"],"steps":["先写不触碰 GPU 的父进程，创建子进程后由子进程独立初始化设备。","验证子进程完成一次小型分配、kernel 和同步，并检查退出码。","另做静态代码审阅或受控测试，识别父进程 GPU 初始化发生在 fork 前的路径。","选择 spawn/exec 作为对照，记录每个进程的初始化和资源释放时间。","查看进程列表与显存信息，确认退出后资源是否按预期释放。"],"acceptance":["成功路径由子进程独立创建并释放 CUDA 资源。","风险测试不在共享或生产 GPU 上执行，且有超时保护。","结论限定到当前框架、操作系统与 CUDA 版本。"],"limitations":"进程行为依赖操作系统、框架和驱动；风险路径可能挂起，不能作为稳定性能基准。"},
+      "exercises":[{"question":"为什么父进程初始化 CUDA 后 fork 出子进程，不能假设子进程获得可用的独立 GPU 状态？","answer":"fork 复制的是内存状态，不会复制驱动/设备队列及其一致性；继承锁和运行时状态可能失效。采用初始化前 fork 或 spawn/exec，子进程重新初始化。"},{"question":"两个 worker 各申请 5 GiB，设备总显存 12 GiB，是否可保证分配成功？","answer":"不能；还要计入驱动、模型、上下文、allocator 缓存、碎片和其它进程开销。按目标环境测量并留出余量。"}]
+    },
+    {
+      "id":"3.3","title":"流与异步语义：隐式同步点在哪","purpose":"把 stream 顺序、跨流依赖和可能阻塞的 API 放进可验证的执行图。",
+      "sections":[
+        {"heading":"3.3.1 stream 内的顺序","paragraphs":["同一 CUDA stream 中提交的工作遵循文档规定的顺序关系；设备可异步于 host 执行，故 launch 返回通常不等于 kernel 完成。顺序保证说明依赖，不承诺一个 stream 内所有操作绝不引发 host 等待；API 细节和默认流模式仍需查文档。","默认 stream 在 legacy 与 per-thread 模式下的交互规则不同，库也可能使用内部 stream。显式创建非默认 stream 可改善调度控制，但若忘记建立数据依赖，会产生竞争；若加了不必要的全设备同步，又会失去并发。"]},
+        {"heading":"3.3.2 跨 stream 建立依赖","paragraphs":["不同 stream 的工作通常可并发或以任意先后执行，除非通过 event wait、stream wait 或其他文档化机制明确建立依赖。若一个 stream 写数据、另一个 stream 读取，生产者完成事件必须先被消费者等待；host 端代码的先后并不自动形成设备完成关系。","异步 memcpy 的 host 内存类型、API 变体和资源生命周期也影响异步能力。调用返回后立即释放或修改缓冲区是否安全，需按该函数文档规定；不能把“Async”名称理解为在所有条件下对 CPU 和 GPU 都完全非阻塞。"]},
+        {"heading":"3.3.3 同步 API 与隐藏等待","paragraphs":["同步可能出现在显式 device synchronize、event synchronize、阻塞式内存传输、某些内存分配、默认流交互或错误检查路径。并非所有调用在所有条件下必然同步；应依据精确函数条目和运行时版本列出候选点，再用 Systems trace 验证主机线程何时阻塞。","过度同步使设备队列空洞，降低工作重叠；同步太少则可能读到未完成数据。优化不是删掉所有 wait，而是仅保留正确依赖并将等待放在必要边界。将同步从循环内移至批次边界可能减少开销，但须保持可见结果语义不变。"]}],
+      "equations":[{"label":"跨流生产者-消费者关系","mathml":"<mrow><mi>producer</mi><mo>→</mo><mi>event</mi><mo>→</mo><mi>wait</mi><mo>→</mo><mi>consumer</mi></mrow>","explanation":"示意依赖链；API 调用的确切建立方式和语义请以对应 CUDA 版本文档为准。"}],
+      "workedExamples":[{"title":"两个 stream 的显式数据依赖","given":"stream A 写入缓冲 X，stream B 随后读取 X；假设写和读各需 2 ms，串行无其它开销。","steps":["若没有依赖，B 的读可能早于 A 完成，结果不正确。","A 记录 event，B 等待该 event 后读取，建立写后读顺序。","设备工作总用时至少约 4 ms，若只看 host enqueue 可能远小于此值。"],"conclusion":"event 的作用是设备执行依赖；host 提交顺序不是跨 stream 完成保证。"}],
+      "table":{"caption":"常见等待边界检查","headers":["候选位置","风险","证据"],"rows":[["显式 device synchronize","等待设备此前工作完成","host trace 阻塞区间"],["阻塞式传输/分配","可能等待先前工作或资源","精确 API 文档与 trace"],["默认流交互","legacy/per-thread 模式差异","构建选项和版本文档"],["event wait","必要依赖或过度串行","事件依赖图与 timeline"]]},
+      "figure":{"src":"assets/chapters/c03-overview.svg","alt":"两个 stream 通过 event 建立生产者写入完成后消费者读取的显式依赖。","caption":"跨流依赖需由 CUDA 文档规定的同步机制建立。"},
+      "lab":{"title":"实验 3.3：定位 stream 中的等待点","goal":"比较单流、跨流无依赖错误示例和显式 event 依赖的执行时间线。","setup":["编写两个短 kernel：一个写数据，一个验证/读取数据。","使用 Nsight Systems 与 CUDA event，并查目标 Toolkit 的 stream/event 文档。"],"steps":["在单 stream 中按顺序提交写与读，校验输出。","将任务拆到两个 stream，使用 event 建立写后读依赖。","记录 host enqueue 时间、event 时间以及 timeline 的实际重叠。","对照代码审查所有 synchronize、阻塞传输和资源释放点。","去掉不必要的全设备同步后重复正确性与计时，保持必要 event。"],"acceptance":["跨流读取始终在写完成后发生，输出正确。","每个等待点都标注是正确性依赖还是测量边界。","设备时间与 host 提交时间分别报告。"],"limitations":"stream 调度及默认流模式依版本和上下文；trace 可能改变短 kernel 的时序。"},
+      "exercises":[{"question":"host 代码先调用 stream A 的写 kernel，再调用 stream B 的读 kernel，是否保证设备写先完成？","answer":"不保证。跨 stream 需用文档化 event/stream wait 等机制建立依赖，或在 host 同步，但同步会阻塞。"},{"question":"为何删掉 synchronize 后总时间变短，却输出偶发错误？","answer":"之前 synchronize 可能承担必要的跨 stream 或 host/device 完成依赖。应以精确依赖替代全局等待，而非盲目删除同步。"}]
+    },
+    {
+      "id":"3.4","title":"显存分配：cudaMalloc 的代价与内存池","purpose":"分析分配频率、缓存池和内存生命周期对延迟、碎片与并发的影响。",
+      "sections":[
+        {"heading":"3.4.1 分配不是普通数组赋值","paragraphs":["设备内存分配可能涉及驱动管理、虚拟地址空间、页映射和同步；具体成本以及是否隐式等待依 API、分配器与 CUDA 版本。将 cudaMalloc 放在每次短 kernel 前，可能让管理开销压过设备计算，但不应从名称推断每一次调用有固定耗时。","先把分配、初始化、kernel 与释放分段计时，分别测冷启动和稳态。若应用反复使用相同尺寸，可以复用缓冲或使用受支持的 stream-ordered allocator/memory pool；复用降低分配频率，但需要更严格的生命周期和并发控制。"]},
+        {"heading":"3.4.2 内存池与 stream-ordered 生命周期","paragraphs":["内存池可以缓存释放块并在后续请求中复用，减少底层分配次数。CUDA memory pool API 的属性、复用策略、跨流依赖和释放语义需逐项查目标版本文档；不同框架 allocator 也有自己的缓存行为，设备报告的已占用与应用实际活跃张量可能不同。","stream-ordered 分配/释放让资源生命周期与队列顺序关联，但多 stream 使用时必须建立事件依赖，避免某 stream 仍访问时另一方释放。池子可减少抖动，却可能保留显存、造成高水位上升或与其他进程竞争；应量化复用率、碎片和峰值。"]},
+        {"heading":"3.4.3 预算、碎片和释放策略","paragraphs":["显存容量账本需包括输入、输出、中间张量、工作区、缓存分配器、图执行资源和系统保留。分配总量小于标称容量仍可能失败，因为连续区、池状态、设备共享和其它进程会改变可用内存。","释放缓存通常不能立刻降低设备已占用统计，也不必然返回物理页面；具体行为因 allocator/driver 而异。通过分配规模扫描和多轮生命周期测试观察高水位，避免在生产循环中频繁清空缓存而引入同步或重分配成本。"]}],
+      "equations":[{"label":"缓冲复用的分配调用数","mathml":"<mrow><msub><mi>N</mi><mi>alloc,reuse</mi></msub><mo>≈</mo><mn>1</mn><mo>,</mo><mspace width=\"0.3em\"/><msub><mi>N</mi><mi>alloc,per-iteration</mi></msub><mo>=</mo><mi>R</mi></mrow>","explanation":"简化为 R 次迭代，假设一个可复用缓冲；不含实际 allocator 后端行为。"}],
+      "workedExamples":[{"title":"每轮分配与复用调用数","given":"处理 1000 个 batch，每个 batch 需要一个 64 MiB 暂存缓冲，假设各 batch 可串行复用同一缓冲。","steps":["逐 batch 分配会调用 1000 次分配和 1000 次释放。","预分配并复用可将相应调用降为 1 次创建与最终释放。","峰值暂存容量仍至少 64 MiB；若 batch 并发执行，可能需要多个缓冲。"],"conclusion":"调用数减少不等于固定的时间节省，需测量并验证并发生命周期。"}],
+      "commonErrors":["将 allocator 缓存占用误读为仍有同等大小的活跃张量。","跨 stream 过早释放异步使用中的缓冲区。","以释放缓存作为每次迭代的默认清理方式而造成重新分配和等待。"],
+      "figure":{"src":"assets/chapters/c03-overview.svg","alt":"设备缓冲从分配、异步使用、按 stream 顺序释放到池中复用的生命周期图。","caption":"生命周期依赖图需按具体分配 API 和 allocator 语义核验。"},
+      "lab":{"title":"实验 3.4：对比分配、池化和显式复用","goal":"测量重复分配与缓冲复用的差异，同时检查内存峰值和异步生命周期正确性。","setup":["使用独占或可控 GPU 环境，准备固定大小的临时设备缓冲操作。","记录 CUDA 版本、框架 allocator 状态和设备内存基线。"],"steps":["实现每迭代申请/释放的基线，分别测首次与后续调用。","实现循环外预分配并复用的版本，保持 kernel 工作相同。","若测试 memory pool，按当前 CUDA API 文档建立 stream 顺序。","在单流及明确跨流依赖下检查正确性和释放时机。","记录调用次数、峰值显存、设备统计及总时间，重复多轮。"],"acceptance":["输出完全相同，异步消费者完成前缓冲不被回收。","区分实际活跃内存、allocator 保留内存和设备总占用。","性能结论绑定 allocator、驱动与 CUDA 版本，不推广为固定调用成本。"],"limitations":"内存池行为由实现、工作集和系统压力决定；显存占用工具采样可能与应用统计时刻不一致。"},
+      "exercises":[{"question":"某循环 500 次，每次申请 8 MiB 缓冲，若单线程顺序执行，预分配复用可减少多少次创建？","answer":"从 500 次降为 1 次，减少 499 次创建；最终释放仍需一次。实际性能变化需测量。"},{"question":"stream A 上释放的缓冲被 stream B 使用，如何保证生命周期正确？","answer":"依据分配 API 的 stream-order 规则，在使用前建立必要 event/wait 依赖，保证 B 完成后资源才可复用/回收；精确语义查当前版本文档。"}]
+    },
+    {
+      "id":"3.5","title":"事件与计时：为什么测出来的时间不对","purpose":"区分 host wall-clock、CUDA event、提交延迟和设备执行时间，形成可复现的测量边界。",
+      "sections":[
+        {"heading":"3.5.1 CUDA event 的观测范围","paragraphs":["CUDA event 在 stream 时间线上记录标记，可用于测量设备队列中两个事件之间的时间差；调用 event record 后 host 通常仍可继续执行。只有等待/查询或读取 elapsed time 的方式可能使 host 观察结果前先等设备完成，具体接口行为查对应 Toolkit 文档。","event 只覆盖它所在 stream 中定义的设备时间线范围，不自动包含此前 host 准备、API 排队、其它 stream 工作或服务请求端到端时间。事件间若有并发工作，elapsed 时间会反映相应队列/时间线位置，解释时需查看完整 trace。"]},
+        {"heading":"3.5.2 host wall-clock 与同步","paragraphs":["host 计时使用单调时钟可观察应用边界，包括 CPU 调用、队列提交以及显式同步等待。若只围住异步 launch 而不在终点同步，得到的往往接近提交时间，不是 GPU 完成时间。反过来，若在起点同步，会把先前工作等待计入，改变测量问题。","要测端到端完成时间，可从 host 起点计时，提交工作，在目标完成边界同步并停止时钟；要测设备 kernel 时间，则使用合适 event 或 profiler。两种指标回答不同问题，报告必须分别命名和标注。"]},
+        {"heading":"3.5.3 稳态、预热与统计","paragraphs":["首次运行可能包含 context 初始化、模块加载、JIT、缓存创建、内存分配和时钟调整。预热能隔离稳态，但若研究真实冷启动，则应单独以新进程测量并保留其阶段，不可用预热结果冒充启动体验。","短 kernel 的 event 分辨率、host 调度与设备频率变化会增加方差。多次迭代可以提高统计稳定性，却可能让缓存驻留、融合或图执行改变工作性质。保存每批样本、样本数量、分位数和测量边界，不只报告最佳一次。"]}],
+      "equations":[{"label":"串行 event 区间平均时间","mathml":"<mrow><mover><mi>t</mi><mo>¯</mo></mover><mo>=</mo><mfrac><mrow><mi>elapsed</mi><mspace width=\"0.2em\"/><mi>time</mi></mrow><mi>R</mi></mfrac></mrow>","explanation":"只有当 R 次操作及计时边界保持一致时才可按次数平均；此平均不等于单请求尾延迟。"}],
+      "workedExamples":[{"title":"批量计时与每次平均","given":"假设 200 次相同 kernel 的 event 区间总耗时为 4 ms，提交前已预热且区间不含其他工作。","steps":["每次平均时间=4 ms/200=0.020 ms。","换算为微秒：0.020 ms×1000=20 μs。","该值不提供单次延迟分布，也不包含 host 提交和冷启动。"],"conclusion":"批量平均提高短任务的计时稳定性，但必须报告其统计意义。"}],
+      "table":{"caption":"计时方式与边界","headers":["方式","包含内容","不自动包含"],"rows":[["host wall-clock + 完成同步","host 调用至指定设备完成的墙钟区间","其他请求/未覆盖阶段"],["CUDA event","stream 设备时间线区间","CPU 准备及其它 stream 全部工作"],["launch 返回时间","提交路径耗时","kernel 完成时间"],["profiler trace","工具采集的多层事件","无扰动的原始生产行为"]]},
+      "figure":{"src":"assets/chapters/c03-overview.svg","alt":"host 提交时间、GPU kernel 时间和 event 标记之间的差异时间线。","caption":"测量边界不同会得到不同数字；同步位置必须显式记录。"},
+      "lab":{"title":"实验 3.5：构造三种计时边界","goal":"对相同 kernel 分别采集 host 提交、event 设备区间和端到端完成时间。","setup":["准备可重复 kernel、CUDA event 和 host 单调时钟。","固定 shape、输入、预热策略和同步方式。"],"steps":["在新进程测一次冷启动全路径，记录初始化与首调。","预热后用 event 包围多次设备工作，保存批样本。","用 host 时钟从调用前到设备完成同步后计端到端区间。","另测无终点同步的 launch 返回时间，清楚标记其非完成时间。","比较分布并用 Nsight Systems 确认计时区间包含的活动。"],"acceptance":["三种时间各自的起止点清晰且不混称。","样本数、预热、同步和统计方法可复现。","未把 profiler 截图或单次最佳值当作无扰动基准。"],"limitations":"event 和 trace 会有测量扰动；短 kernel 与频率变化会造成明显方差。"},
+      "exercises":[{"question":"launch 返回耗时 15 μs，event kernel 时间 40 μs，二者矛盾吗？","answer":"不矛盾。launch 返回测量 host 提交，kernel event 测量设备时间；host 可在设备完成前返回。"},{"question":"将 1000 次迭代总时间除以 1000，能否称作 P99 请求延迟？","answer":"不能。它是批量均值，抹去了单次分布和排队尾部；P99 需要按请求边界采样并按分位数统计。"}]
+    },
+    {
+      "id":"3.6","title":"错误模型：sticky error 的传染性","purpose":"建立同步检查、异步错误定位和错误状态清理的可靠流程。",
+      "sections":[
+        {"heading":"3.6.1 API 错误与异步执行错误","paragraphs":["CUDA API 通常通过返回码报告调用阶段错误；kernel 异步执行时，越界访问或非法指令可能在后续同步、event 查询或其它 API 调用才被观察到。错误报告位置因此可能晚于根因，不应只修复报错行附近代码。","CUDA 文档对哪些 API 会返回先前异步错误、错误状态如何处理有具体定义。将每次 API 返回值与 kernel launch error 检查结合起来，并在诊断时在可控边界同步，才能缩小错误所在区间。同步检查会改变性能，所以应与生产计时分离。"]},
+        {"heading":"3.6.2 sticky error 与进程状态","paragraphs":["某些设备执行错误会使当前 context 进入不可继续正常工作的状态，需按 CUDA 文档规定处理，通常应记录完整错误并重建受影响进程/context。不能把“sticky”理解为任何错误都永久污染所有 GPU；影响范围、恢复方式和错误类型应以官方文档为准。","错误处理应避免吞掉首次故障后继续提交工作，造成后续多条误导性错误。捕获首个错误时保存 kernel 名、输入 shape、设备、版本、launch 配置和最近同步点；确保进程清理逻辑不覆盖原始错误码。"]},
+        {"heading":"3.6.3 分段定位方法","paragraphs":["先做输入校验和 CPU 参考，再运行最小 GPU 工作；逐步加入分配、拷贝、kernel、跨流、并发和异步流水。每阶段增加检查点并在调试模式同步，确定最后成功与首个失败区间。检查工具应与设备/Toolkit 兼容，并报告其覆盖限制。","边界错误常见于非整除 tile、空输入、负 stride、越界指针和整数溢出；竞态可能只在高负载或特定时序出现。固定种子并加入极端 shape、重复压力和多线程测试，不因单次成功就判定无错误。"]}],
+      "equations":[{"label":"错误定位区间","mathml":"<mrow><msub><mi>stage</mi><mi>failure</mi></msub><mo>∈</mo><mo>(</mo><msub><mi>last</mi><mi>success</mi></msub><mo>,</mo><msub><mi>first</mi><mi>observed error</mi></msub><mo>]</mo></mrow>","explanation":"观测错误可能延迟暴露；逐段同步和检查可缩小区间，不保证错误发生于报告调用。"}],
+      "workedExamples":[{"title":"分段缩小异步错误范围","given":"程序依次执行分配 A、拷贝 B、kernel K1、kernel K2、结果拷贝 C；末端同步报错。","steps":["在 K1 后同步并检查；若失败则根因范围缩至 A/B/K1。","若 K1 后通过，再在 K2 后同步；若失败则重点检查 K2 及其输入依赖。","每次调试记录第一个失败点，之后退出而不继续运行。"],"conclusion":"这是定位流程，不是 CUDA 错误语义替代品；具体错误类别应查官方 API 文档。"}],
+      "commonErrors":["只检查最后一次同步错误而忽略更早的 launch/API 返回码。","异步执行失败后继续提交工作并把后续错误当成新根因。","把调试同步保留在性能基准中而不标注。"],
+      "figure":{"src":"assets/chapters/c03-overview.svg","alt":"API 调用和多个异步 kernel 之间插入错误检查点，逐步缩小失败区间的流程图。","caption":"同步检查用于调试定位，会改变执行时序，不应与性能测量混用。"},
+      "lab":{"title":"实验 3.6：为 kernel 链加入错误检查点","goal":"练习逐 API 检查和异步执行错误的分段定位。","setup":["准备一个正确的多阶段 kernel 程序和可控测试环境。","调试期间开启适用的 CUDA 内存/同步检查工具，并记录其版本。"],"steps":["为分配、拷贝、launch 和 event/synchronize 添加返回码检查。","在阶段间加入调试同步，确认每阶段输出和边界。","使用安全的、隔离测试中的可复现错误输入演练失败定位；不要在共享设备执行破坏性测试。","记录第一个失败点、错误类别、kernel、shape 和编译版本。","修复后移除非必要调试同步，再用独立性能流程重新测量。"],"acceptance":["程序不会忽略 API 返回错误或 kernel launch 错误。","能区分 launch 配置错误与异步设备执行错误。","性能结果不含调试同步或 sanitizer 开销，除非明确标注。"],"limitations":"错误可延迟报告且工具覆盖有限；严重 context 错误可能要求进程重启。"},
+      "exercises":[{"question":"kernel K1 非法访问，但程序在后续 memcpy 才报告错误，首要怀疑哪个阶段？","answer":"应回到 K1 及其输入/索引检查；异步错误可能在后续调用暴露。逐段同步以缩小区间。"},{"question":"为什么每个 kernel 后加全设备同步不适合直接作为性能版本？","answer":"同步改变并发和关键路径，可能引入额外等待；它适用于调试定位。性能版只保留正确依赖，并按相同边界计时。"}]
+    },
+    {
+      "id":"3.7","title":"国产对照：MUSA Driver / NeuWare / MXMACA / BIRENSUPA","purpose":"采用版本、设备和 API 级证据比较异构软件栈，不从厂商名称推断兼容性或性能。",
+      "sections":[
+        {"heading":"3.7.1 先比较层次，而非品牌标签","paragraphs":["MUSA、NeuWare、MXMACA、BIRENSUPA 等属于不同厂商生态中的软件/硬件栈名称，组件边界、支持设备和 API 契约可能随发行版本变化。比较时先拆分编译器、Runtime、Driver、算子库、通信库、调试工具和框架适配，再对齐各层具体版本。","产品宣传或迁移指南不能代替精确接口文档。对于专有栈，需核对厂商、设备 SKU、固件、驱动、编译器、框架插件及 API 版本；不假设 CUDA 语义完全复制，也不据名称相似声称 ABI 或源代码兼容。"]},
+        {"heading":"3.7.2 Driver/Runtime 语义核验","paragraphs":["迁移 CUDA 应用时，逐项检查设备发现、上下文、stream/event、异步拷贝、内存分配、错误码和同步语义。相同函数名可能有不同限制、线程安全性、可用架构或同步边界；相似接口不等于完全相同契约。","以官方发布文档、API reference 和兼容性矩阵作为语义依据，再用目标设备最小样例验证。报告精确驱动/编译器/SDK 版本与未支持项；若资料未公开某行为，应标为待厂商确认，不补造性能或错误语义。"]},
+        {"heading":"3.7.3 迁移风险与验证矩阵","paragraphs":["建立迁移矩阵覆盖编译、链接、运行、数值、同步、性能和部署。特别检查自定义 PTX/SASS、内联汇编、第三方库、图执行、内存池和多 GPU 通信，这些依赖通常无法由简单源码替换解决。","验证代表性算子和真实模型分布，而非只跑 hello-world。通过错误注入、非整除 shape、并发流、资源压力和长时间运行检查稳健性；遇到差异时依据各自官方版本资料讨论，不把一个厂商的工具行为套到另一个厂商。"]}],
+      "equations":[{"label":"异构栈可比性条件","mathml":"<mrow><mi>comparison</mi><mo>⇒</mo><mi>same workload</mi><mo>∧</mo><mi>declared quality</mi><mo>∧</mo><mi>verified version</mi></mrow>","explanation":"概念性对照条件；性能还需相同测量边界、设备数量和系统配置。"}],
+      "workedExamples":[{"title":"迁移兼容矩阵的计数","given":"教学项目有 4 类测试：正确性、异步顺序、错误处理、性能；在两个厂商栈各测试 3 个精确版本组合。","steps":["最低测试单元数=4×2×3=24 个组合/类别检查。","每个组合需记录设备和软件栈版本；不支持的组合标为不适用并给出官方依据。","性能项要单独重复采样，不能用正确性通过替代性能验证。"],"conclusion":"矩阵帮助管理验证范围，不表示每个组合具有相同 API 行为。"}],
+      "table":{"caption":"比较 proprietary stack 时必须核实","headers":["层面","需确认内容","不可推断"],"rows":[["API","函数签名、错误和同步契约","名字相似即语义一致"],["设备","精确 SKU、驱动、固件支持","厂商系列名代表统一规格"],["库/框架","版本、算子覆盖、回退路径","一个算子通过即全图兼容"],["性能","同负载与测量边界的实测","CUDA benchmark 可直接换算"]]},
+      "figure":{"src":"assets/chapters/c03-overview.svg","alt":"异构计算软件栈的设备、驱动、运行时、库与应用层对照及版本核验路径。","caption":"厂商栈层次仅作审查框架；具体组件和能力以精确版本官方资料为准。"},
+      "lab":{"title":"实验 3.7：建立跨厂商运行时验证清单","goal":"为一种 CUDA 运行时功能建立可审计的跨栈兼容和性能验证矩阵。","setup":["选择团队可合法访问的精确厂商设备和官方 SDK 发行版本。","以厂商官方文档为依据；不可用未证实的 CUDA 对照猜测补空白。"],"steps":["选定 stream/event、分配或错误处理中的一项功能作为迁移对象。","收集两边对应 API reference、版本兼容矩阵和 release notes。","构建最小正确性程序，覆盖同步、边界及错误返回。","记录编译器、驱动、固件、设备型号、框架插件和构建参数。","如比较性能，固定输入/质量/测量范围，并报告重复样本及平台限制。"],"acceptance":["所有比较绑定精确 vendor、设备、SDK/driver 版本。","API 差异、未知项与回退策略明确，不声称未验证的兼容。","性能数字来自目标设备同口径实测，而非推算或营销峰值。"],"limitations":"专有栈公开文档与工具能力可能不同；结果仅对被测版本组合成立。"},
+      "exercises":[{"question":"某厂商 Runtime 函数与 CUDA 函数同名，可否假定异步语义相同？","answer":"不可以。核对精确版本 API 文档、release notes 和实际依赖测试；名字相同不构成语义保证。"},{"question":"比较两个 proprietary stack 时，哪些信息是最小必需？","answer":"精确设备/SKU、固件、驱动、编译器/SDK、库和框架版本，完整工作负载、正确性/质量标准、测量边界与原始样本。"}]
+    }
+  ],
+  "chapterProject":{"title":"综合项目：拆解一次 GPU 调用的全生命周期","deliverables":["绘制 host API、stream、event、kernel、内存及同步的调用图。","为冷启动、稳态 kernel 和端到端完成时间分别设计测量。","提交多进程初始化策略与显存生命周期/峰值预算。","列出每个 API 错误检查点和异步故障定位方案。","如进行跨厂商测试，附精确设备/软件版本矩阵及官方来源。"],"rubric":[["边界和语义","30%","API、stream、event 与版本限制准确。"],["诊断设计","25%","冷启动、异步错误和测量边界分离。"],["正确性","20%","生命周期、并发与错误处理可靠。"],["证据与复现","25%","原始样本、命令、环境和资料可追溯。"]]},
+  "references":[{"title":"NVIDIA CUDA C++ Programming Guide","url":"https://docs.nvidia.com/cuda/cuda-programming-guide/","use":"Runtime/Driver、context、stream、event、内存管理和设备执行语义。"},{"title":"CUDA Runtime API Reference","url":"https://docs.nvidia.com/cuda/cuda-runtime-api/","use":"Runtime 函数返回值、资源管理与具体调用契约。"},{"title":"CUDA Driver API Reference","url":"https://docs.nvidia.com/cuda/cuda-driver-api/","use":"Driver API 的 context、module、stream 和同步接口。"},{"title":"NVIDIA Nsight Systems User Guide","url":"https://docs.nvidia.com/nsight-systems/UserGuide/index.html","use":"host/device 时间线、同步、API 调用和并发诊断。"},{"title":"CUDA C++ Best Practices Guide","url":"https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/","use":"计时、异步执行和性能测量实践。"},{"title":"摩尔线程 MUSA 开发者门户","url":"https://developer.mthreads.com/","use":"MUSA 软件栈和开发文档入口；核对精确 SDK/Driver 版本。"},{"title":"寒武纪官方入口","url":"https://www.cambricon.com/","use":"NeuWare 与相关产品文档入口；以目标版本的官方 API/reference 为准。"},{"title":"沐曦开发者门户","url":"https://developer.metax-tech.com/","use":"MXMACA/MXNN 相关开发资料入口；核对精确产品与 SDK 版本。"},{"title":"壁仞科技官方入口","url":"https://www.birentech.com/","use":"BIRENSUPA 及平台公开资料入口；能力和 API 以实际发行文档为准。"}],
+  "editorialNote":"CUDA 的同步、异步错误、上下文和内存池规则均需按目标 Toolkit/Driver API 版本查证。MUSA、NeuWare、MXMACA、BIRENSUPA 等专有栈的比较必须基于 exact vendor/version/设备官方资料与实测；本章不推断兼容或性能数值。"
+}

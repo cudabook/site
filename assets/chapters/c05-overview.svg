@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" role="img" aria-labelledby="title desc">
+  <title id="title">算子库与通信库的调用和关键路径</title>
+  <desc id="desc">展示 BLAS、DNN、融合算子、workspace 和布局转换的分层，以及 NCCL ring/tree 通信、专家并行 dispatch、GEMM 和 combine 的耦合路径。</desc>
+  <defs>
+    <linearGradient id="bg" x2="0" y2="1"><stop stop-color="#f8fbff"/><stop offset="1" stop-color="#eaf1fa"/></linearGradient>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0 0L10 5 0 10z" fill="#466a91"/></marker>
+    <style>
+      text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;fill:#17324d}.h{font-size:25px;font-weight:700}
+      .label{font-size:18px;font-weight:650}.small{font-size:15px;fill:#50677d}
+      .box{fill:#fff;stroke:#6685a5;stroke-width:2;rx:12}.blue{fill:#dcecff;stroke:#3673ad;stroke-width:2;rx:12}
+      .gold{fill:#fff0d6;stroke:#c58a27;stroke-width:2;rx:12}.green{fill:#e2f4e9;stroke:#4e9262;stroke-width:2;rx:12}
+      .arrow{stroke:#466a91;stroke-width:3;fill:none;marker-end:url(#arrow)}.dash{stroke:#7290ad;stroke-width:2;fill:none;stroke-dasharray:8 7;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="1280" height="720" fill="url(#bg)"/>
+  <text x="54" y="52" class="h">算子抽象与执行成本链</text>
+  <rect x="55" y="105" width="220" height="82" class="box"/><text x="123" y="140" class="label">BLAS</text><text x="82" y="167" class="small">向量 / 矩阵原语</text>
+  <rect x="330" y="105" width="220" height="82" class="blue"/><text x="408" y="140" class="label">DNN 库</text><text x="359" y="167" class="small">网络算子与算法选择</text>
+  <rect x="605" y="105" width="220" height="82" class="green"/><text x="669" y="140" class="label">融合 / 图执行</text><text x="635" y="167" class="small">减少中间流量或 launch</text>
+  <rect x="880" y="105" width="335" height="82" class="gold"/><text x="925" y="140" class="label">应用计算图</text><text x="914" y="167" class="small">质量、shape 与端到端约束</text>
+  <path d="M275 146H322M550 146H597M825 146H872" class="arrow"/>
+  <text x="55" y="238" class="h">一次库调用的可见与隐含工作</text>
+  <rect x="60" y="265" width="180" height="72" class="box"/><text x="82" y="294" class="label">layout 转换</text><text x="83" y="321" class="small">重排 / 临时张量</text>
+  <rect x="290" y="265" width="180" height="72" class="gold"/><text x="323" y="294" class="label">workspace</text><text x="310" y="321" class="small">分配 / 复用生命周期</text>
+  <rect x="520" y="265" width="180" height="72" class="blue"/><text x="573" y="294" class="label">算法选择</text><text x="543" y="321" class="small">启发式 / 初始化</text>
+  <rect x="750" y="265" width="180" height="72" class="green"/><text x="790" y="294" class="label">核心 kernel</text><text x="775" y="321" class="small">device 执行</text>
+  <rect x="980" y="265" width="200" height="72" class="box"/><text x="1015" y="294" class="label">同步 / 回传</text><text x="1008" y="321" class="small">host 可见边界</text>
+  <path d="M240 301H282M470 301H512M700 301H742M930 301H972" class="arrow"/>
+  <text x="55" y="395" class="h">NCCL collective 与专家并行</text>
+  <rect x="60" y="428" width="160" height="75" class="blue"/><text x="96" y="458" class="label">rank 0</text><text x="88" y="485" class="small">local tensor</text>
+  <rect x="280" y="428" width="160" height="75" class="blue"/><text x="316" y="458" class="label">rank 1</text><text x="308" y="485" class="small">local tensor</text>
+  <rect x="500" y="428" width="170" height="75" class="gold"/><text x="538" y="458" class="label">collective</text><text x="527" y="485" class="small">ring / tree 模型</text>
+  <path d="M220 465H272M440 465H492" class="arrow"/>
+  <text x="735" y="430" class="small">EP 数据路径</text>
+  <rect x="735" y="445" width="135" height="68" class="gold"/><text x="752" y="474" class="label">Dispatch</text><text x="749" y="498" class="small">token 路由</text>
+  <rect x="910" y="445" width="135" height="68" class="green"/><text x="923" y="474" class="label">Expert GEMM</text><text x="937" y="498" class="small">shape 不均</text>
+  <rect x="1085" y="445" width="135" height="68" class="gold"/><text x="1104" y="474" class="label">Combine</text><text x="1102" y="498" class="small">返回聚合</text>
+  <path d="M870 479H902M1045 479H1077" class="arrow"/>
+  <path d="M735 542H1220" class="dash"/>
+  <text x="749" y="568" class="small">可能重叠的区间须由 stream/event 依赖与完整时间线确认</text>
+  <rect x="60" y="585" width="590" height="76" class="box"/>
+  <text x="84" y="616" class="label">近似模型</text><text x="84" y="643" class="small">T ≈ α + S/B；消息、拓扑、协议和版本决定参数</text>
+  <rect x="690" y="585" width="530" height="76" class="box"/>
+  <text x="715" y="616" class="label">有效诊断</text><text x="715" y="643" class="small">相同 workload + exact versions + trace + 正确性门</text>
+  <text x="55" y="697" class="small">概念图不描述特定库的内部实现或必选通信算法。</text>
+</svg>

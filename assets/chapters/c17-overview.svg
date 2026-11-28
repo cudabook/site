@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" role="img" aria-labelledby="title desc">
+  <title id="title">Autograd 生命周期、保存张量与重计算</title>
+  <desc id="desc">前向计算产生激活，部分张量被保存供反向使用；反向消费保存值并释放图状态。checkpoint 通过反向时重算部分前向来减少长期保存。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#334155"/>
+    </marker>
+    <style>
+      text{font-family:system-ui,sans-serif;fill:#0f172a}
+      .node{fill:#eff6ff;stroke:#2563eb;stroke-width:2;rx:14}
+      .save{fill:#fff7ed;stroke:#ea580c;stroke-width:2;rx:14}
+      .recomp{fill:#f5f3ff;stroke:#7c3aed;stroke-width:2;rx:14}
+      .edge{stroke:#334155;stroke-width:2.5;fill:none;marker-end:url(#arrow)}
+      .dash{stroke:#7c3aed;stroke-width:2.5;stroke-dasharray:8 6;fill:none;marker-end:url(#arrow)}
+      .label{font-size:18px;font-weight:650}
+      .small{font-size:14px;fill:#334155}
+    </style>
+  </defs>
+  <rect width="960" height="420" fill="#fff"/>
+  <text x="32" y="40" font-size="24" font-weight="700">计算图中的存储—重算权衡</text>
+  <rect class="node" x="48" y="128" width="170" height="88"/>
+  <text class="label" x="133" y="164" text-anchor="middle">前向算子</text>
+  <text class="small" x="133" y="191" text-anchor="middle">产生激活</text>
+  <rect class="save" x="310" y="128" width="190" height="88"/>
+  <text class="label" x="405" y="164" text-anchor="middle">保存张量</text>
+  <text class="small" x="405" y="191" text-anchor="middle">存活至 backward</text>
+  <rect class="node" x="606" y="128" width="170" height="88"/>
+  <text class="label" x="691" y="164" text-anchor="middle">反向计算</text>
+  <text class="small" x="691" y="191" text-anchor="middle">消费梯度依赖</text>
+  <path class="edge" d="M218 172H302"/>
+  <path class="edge" d="M500 172H598"/>
+  <rect class="recomp" x="310" y="286" width="250" height="82"/>
+  <text class="label" x="435" y="319" text-anchor="middle">Checkpoint 重算</text>
+  <text class="small" x="435" y="346" text-anchor="middle">少保存 · 多执行</text>
+  <path class="dash" d="M133 216V327H302"/>
+  <path class="dash" d="M560 327H691V224"/>
+  <text class="small" x="32" y="398">实际峰值取决于张量存活区间、dtype、临时工作区与重算时点。</text>
+</svg>

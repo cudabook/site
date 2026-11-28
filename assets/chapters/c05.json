@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "chapterId": "c05",
+  "title": "算子库与通信库",
+  "subtitle": "理解高性能库如何封装算法选择与数据布局，并把 GEMM、集合通信和应用关键路径纳入同一账本。",
+  "estimatedStudyHours": 5,
+  "readingGuide": "由 BLAS、DNN 和融合算子建立库的抽象层级；接着拆解 layout、workspace 和启发式带来的隐含成本；之后学习 NCCL 的 collective 语义及 ring/tree 的模型，最后分析专家并行中的通信—计算耦合。国产库比较以厂商 exact version 文档为准，不能由名称或单次 benchmark 推断通用胜负。",
+  "outcomes": [
+    "区分数学接口、算子库、深度学习库和融合 kernel 的职责。",
+    "识别调用前后的布局转换、workspace、初始化和算法选择成本。",
+    "解释 NCCL collective 的参与 rank、计数、数据类型和 stream 语义。",
+    "用延迟—带宽模型估算 ring/tree 路径，并识别模型限制。",
+    "分析专家并行 token dispatch、all-to-all 与 GEMM 的关键路径和负载不均。",
+    "基于精确版本和同口径证据比较 muBLAS、CNNL、MXNN、TopsAten、ATB 等库。"
+  ],
+  "prerequisites": [
+    "理解 GEMM、张量布局、设备 stream 和多 GPU rank 的基本概念。",
+    "会使用 CUDA event 或 framework profiler 进行基本性能测量。",
+    "通信实验需要至少两个 GPU 或集群；无多卡时可手算模型，但不得将演算当成 NCCL 测量。"
+  ],
+  "resources": [
+    {
+      "label": "下载：Ring / recursive-doubling 通信代价模型",
+      "path": "assets/chapters/c05/collective_cost_model.py",
+      "description": "用显式 rank 数、payload、每阶段延迟和每 rank 有效带宽计算两类 AllReduce 模型；只作算法级估算，不读取硬件或猜测 NCCL 实际选型。"
+    }
+  ],
+  "roadmap": [
+    ["1 · 库分层","从基础线性代数到融合算子识别抽象边界。"],
+    ["2 · 调用成本","量化 layout、workspace、初始化和启发式。"],
+    ["3 · 集合通信","理解 rank 参与、算法模型和同步语义。"],
+    ["4 · 应用耦合","把通信放进专家并行和端到端关键路径。"],
+    ["5 · 生态比较","用官方版本资料和相同 workload 做验证。"]
+  ],
+  "notation": [
+    ["A,B,C","GEMM 矩阵；布局由 shape、stride、dtype 等调用参数确定。"],
+    ["workspace","库算法临时使用的工作区；大小和生命周期依算法/API。"],
+    ["rank / P","集体通信中的进程/设备标识及参与者数量。"],
+    ["S","每 rank 输入张量的逻辑字节量；物理通信字节可能不同。"],
+    ["α, B","通信近似模型中的固定延迟和有效带宽，依消息与拓扑变化。"],
+    ["EP","专家并行：token 被路由到不同专家，常涉及 dispatch/combine 通信。"]
+  ],
+  "sections": [
+    {
+      "id":"5.1","title":"算子库分层：BLAS → DNN → 融合","purpose":"理解库接口如何从数学原语扩展到高层神经网络操作及融合实现。",
+      "sections":[
+        {"heading":"5.1.1 BLAS 与稳定数学接口","paragraphs":["BLAS 将向量、矩阵乘法等常见线性代数操作封装成标准化调用，使应用可把重点放在数学问题与布局参数，而不是手写所有线程映射。cuBLAS 等 GPU 库选择针对设备和输入参数的实现；支持范围、数据类型、算法与 workspace 由目标版本 API 规定。","同一 GEMM 接口可因 M/N/K、转置、leading dimension、dtype、math mode 和对齐选到不同 kernel。调用成功不代表算法路径固定；若性能突然变化，应记录库版本与完整参数，并使用官方日志/工具确认算法选择。"]},
+        {"heading":"5.1.2 DNN 算子与图层融合","paragraphs":["DNN 库将卷积、归一化、注意力等常用运算按神经网络语义组织，通常提供多算法、格式和 workspace 选择。高层框架可能进一步通过图编译或 dispatcher 融合算子，省掉中间张量和 launch；实际使用路径取决于框架版本、shape 和编译条件。","融合能降低中间读写和启动成本，却可能增大寄存器压力、限制算法选择或改变浮点舍入顺序。比较分离/融合版本时，把数据转换、临时内存、初始化和完整输出 epilogue 一并计入，并执行同一正确性与数值门。"]},
+        {"heading":"5.1.3 从库调用到端到端工作","paragraphs":["库性能需结合调用边界：host 分配和 descriptor 准备可能不在设备 kernel 时间内，首次启发式搜索也可能包含初始化成本。短算子中这些固定开销所占比例较大；稳态重用 descriptor 或 graph capture 后的路径又可能不同。","选库不是单核函数竞赛。算子链之间的数据布局、同步、工作区复用和执行图决定整体性能。用应用级 trace 找关键路径，再对关键库调用分析；非关键算子的微小加速可能不改变总时延。"]}],
+      "equations":[{"label":"GEMM 数学工作量","mathml":"<mrow><mi>F</mi><mo>≈</mo><mn>2</mn><mi>M</mi><mi>N</mi><mi>K</mi></mrow>","explanation":"稠密矩阵乘的常用计数，不包括 epilogue、额外转换和稀疏跳过。"}],
+      "workedExamples":[{"title":"融合减少一次中间张量往返的账本","given":"假设中间张量含 1,000,000 个 FP32 元素，分离实现写一次并由下一算子读一次，不计缓存和其他开销。","steps":["一次张量大小=1,000,000×4=4,000,000 bytes。","写+读逻辑流量=8,000,000 bytes=8 MB。","融合若确实消除这次往返，可少 8 MB 逻辑流量；真实物理字节与时间还需测量。"],"conclusion":"融合的收益模型基于实际消除的数据交换，而非仅凭算子数量减少。"}],
+      "table":{"caption":"库层级选择","headers":["层次","常见责任","主要核验"],"rows":[["BLAS","向量/矩阵线性代数","参数、算法、dtype、layout"],["DNN","神经网络算子及多算法","workspace、张量格式、版本支持"],["融合/图","消除中间张量、组合执行","数值、寄存器、完整路径"],["手写 kernel","特定工作负载定制","维护成本、边界与跨版本测试"]]},
+      "figure":{"src":"assets/chapters/c05-overview.svg","alt":"BLAS、DNN、融合执行和应用计算图之间的库分层示意。","caption":"层次是抽象模型；实际调用和融合由库/框架版本决定。"},
+      "lab":{"title":"实验 5.1：比较库算子与融合调用路径","goal":"从同一数学工作量构建库调用和融合候选，分别测单算子与端到端成本。","setup":["准备版本匹配的 CUDA、cuBLAS/cuDNN 或目标框架库。","固定 shape、dtype、stride、数学精度和数值容差。"],"steps":["用官方库实现一个 GEMM 或 DNN 运算并检查结果。","构建含后续 elementwise 运算的分离路径和可用融合路径。","记录每条路径 workspace、布局转换、临时张量和首次初始化。","使用相同预热、同步和样本方法分别计单调用与整条算子链。","用 profiler 检查融合是否减少 kernel、数据交换或引入额外资源压力。"],"acceptance":["数学工作与输出容差一致。","首次/稳态、单 kernel/完整链条时间分开报告。","库算法和支持范围只对精确版本做声明。"],"limitations":"库启发式和融合规则随版本、shape 及设备改变；单一 shape 结果不能代表生产分布。"},
+      "exercises":[{"question":"融合消除 2 个 kernel launch，但寄存器压力上升导致时间变慢，是否与融合目标矛盾？","answer":"不矛盾。融合省掉 launch/中间流量，但资源压力可能降低驻留或增加 spill；净效果必须端到端测量。"},{"question":"cuBLAS 的同一 GEMM API 是否保证所有 shape 使用同一算法？","answer":"不保证。算法选择可依形状、布局、dtype、版本和配置变化；应记录参数并按文档/工具验证。"}]
+    },
+    {
+      "id":"5.2","title":"调用库的隐藏成本：layout 转换、workspace、启发式","purpose":"把接口外观下的数据转换、临时空间和算法选择成本纳入性能账本。",
+      "sections":[
+        {"heading":"5.2.1 Layout 和数据准备","paragraphs":["库接受的逻辑张量形状不一定等于底层 kernel 所需布局。stride、转置标记、alignment、tensor format 或 packed representation 可能触发隐式重排或内部转换；API 是否直接支持某布局需查对应版本文档。","转换成本可能被调用者的计时遗漏，也可能因缓存或前置 producer 融合而隐藏。用 Systems trace 和分配/拷贝记录观察完整调用，再与直接支持布局的候选比较。若多个后续算子重复消费，单次转换也可能被摊销；应按整个图评估。"]},
+        {"heading":"5.2.2 Workspace 的大小与生命周期","paragraphs":["workspace 为某些算法提供临时缓冲，大小可能由 shape、算法和库版本决定。API 可能提供 workspace size 查询或要求调用者传入内存；查询本身、分配成本和工作区复用策略应从官方文档确认。不要对同一设备上的一次结果硬编码为普遍需求。","在并发 stream 中复用 workspace 需确保上一使用完成，或为并发算法提供不重叠区域。过度分配会挤占其它 kernel 的显存或影响 allocator；空间大小与 kernel 性能应联合分析。"]},
+        {"heading":"5.2.3 启发式选择与确定性","paragraphs":["库可根据设备、shape、数据类型和限制选择实现，有些路径可能进行启发式搜索或依赖缓存。搜索可能带来首次调用额外成本，结果也会因版本、环境和输入变动。若应用要求确定性或固定算法，应使用文档支持的接口/设置并接受其限制。","基准时明确是否在计时区间内包含算法查找、descriptor 初始化和 workspace 分配。保存库日志和选项；在新进程与稳态进程分别测量，避免把缓存的算法选择成本混入或遗漏。"]}],
+      "equations":[{"label":"库调用完整成本","mathml":"<mrow><msub><mi>T</mi><mi>call</mi></msub><mo>=</mo><msub><mi>T</mi><mi>prepare</mi></msub><mo>+</mo><msub><mi>T</mi><mi>convert</mi></msub><mo>+</mo><msub><mi>T</mi><mi>kernel</mi></msub><mo>+</mo><msub><mi>T</mi><mi>sync/return</mi></msub></mrow>","explanation":"各项可能并行或部分重叠；公式是待验证的账本分解。"}],
+      "workedExamples":[{"title":"布局转换的读写量","given":"一个 FP16 张量有 2,000,000 元素，转换 kernel 完整读取一次并写出一次，不计临时对齐开销。","steps":["张量大小=2,000,000×2=4,000,000 bytes。","转换逻辑读写量=4 MB+4 MB=8 MB。","若转换每个请求都发生，Q 个请求的逻辑流量约 8Q MB；实际可因融合、缓存或重用变化。"],"conclusion":"记录转换是否在库调用范围内及其调用频率。"}],
+      "table":{"caption":"隐含成本审计","headers":["成本项","可能出现位置","需要证据"],"rows":[["layout 转换","输入预处理或内部 kernel","trace、拷贝与临时张量"],["workspace","算法执行期间","size 查询、峰值、生命周期"],["启发式/初始化","首次调用或 descriptor 创建","冷/热调用对照、日志"],["同步/回传","返回值/结果可见边界","host trace 与 API 文档"]]},
+      "figure":{"src":"assets/chapters/c05-overview.svg","alt":"库调用前后的布局转换、workspace、启发式选择和核心 kernel 成本链。","caption":"隐含工作须在目标库版本的调用路径和 trace 中确认。"},
+      "lab":{"title":"实验 5.2：审计一次库调用的全成本","goal":"定位布局转换、workspace、初始化与核心 kernel 各自是否进入测量边界。","setup":["选择可输出调用 trace 的 GPU 算子库及固定 shape。","记录库版本、输入 stride、dtype 和 workspace 配置。"],"steps":["运行冷启动调用并采集 host/device trace。","预热后重复相同调用，记录稳态时间和临时分配。","尝试直接兼容布局与需转换布局，保证数学结果一致。","记录 workspace 查询值、分配行为及并发使用策略。","按阶段汇总成本，并在计时边界外/内分别做对照。"],"acceptance":["转换、workspace 和初始化是否存在有 trace 或文档支持。","workspace 生命周期在并发时安全。","性能对比包含实际完整调用而不是只挑核心 kernel。"],"limitations":"库内部实现并非所有版本公开；无法直接观测的部分应标明未知，不能臆测。"},
+      "exercises":[{"question":"两个调用的核心 kernel 时间相同，但完整调用时间差 0.5 ms，可能的非 kernel 成本有哪些？","answer":"布局转换、workspace 分配、启发式/初始化、host 调用或同步等待；用 trace、冷/热对照和内存记录定位。"},{"question":"workspace 查询得到 64 MiB，是否表示每次调用都需要新增 64 MiB 设备显存？","answer":"不一定。需求依算法和调用，已有内存可复用；需查 API 生命周期并观察 allocator 和并发安全。"}]
+    },
+    {
+      "id":"5.3","title":"NCCL 语义与 ring / tree 路径","purpose":"理解 collective 的用户可见语义，并以近似模型解释消息尺寸和拓扑对延迟的影响。",
+      "sections":[
+        {"heading":"5.3.1 Collective 的参与契约","paragraphs":["NCCL collective 在 communicator 中由多个 rank 参与，调用顺序、count、datatype、root 等参数必须按 API 规定匹配。collective 通常在设备 stream 上执行；实际完成与 host 调用返回的关系应以精确版本 NCCL 文档核验，不能将 launch 异步性误当作数据已到达。","所有 rank 的 collective 顺序不一致、张量 count 不匹配或某 rank 提前退出，都可能导致错误或死锁。诊断时记录 rank、communicator、调用顺序和每 rank 参数；最小化 rank 数与消息后重现，再通过官方 NCCL Tests 验证环境。"]},
+        {"heading":"5.3.2 Ring 与 tree 近似模型","paragraphs":["Ring AllReduce 可理解为 reduce-scatter 和 all-gather 两个阶段，消息分成多个分片在环上多轮传递。其理想每 rank 发送量可粗略写作 2(P−1)S/P；当 P 增大时算法带宽效率与轮次延迟需共同考虑。NCCL 实际选择可能随版本、拓扑、协议和消息量变化。","Tree 路径沿层次结构做聚合和广播，可能减少某些轮次或适应特定拓扑，但根节点负载、链路共享和消息大小影响结果。不能只凭 rank 数断言 ring 或 tree 必然更快；应从文档/日志了解实现，再测实际 collective。"]},
+        {"heading":"5.3.3 延迟与带宽主导区间","paragraphs":["简化通信模型 T≈α+S/B 将固定启动/协议延迟 α 与数据传输时间 S/B 分开。小消息常更受 α 影响，大消息更多受有效带宽影响；多个阶段、rank 同步、网络拥塞和协议分片会使模型偏离。","拟合 α 和 B 时使用同一拓扑与协议条件下的消息扫描，并报告拟合区间。将单向点对点测得的 B 用于 collective 只能作粗略上限/估算；并发链路与 NCCL 管线可能改变可持续值。"]}],
+      "equations":[{"label":"简化 ring AllReduce 每 rank 发送量","mathml":"<mrow><msub><mi>V</mi><mi>send</mi></msub><mo>≈</mo><mn>2</mn><mfrac><mrow><mi>P</mi><mo>−</mo><mn>1</mn></mrow><mi>P</mi></mfrac><mi>S</mi></mrow>","explanation":"算法级理想化估算，不是 NCCL 物理总线字节或强制执行路径。"},{"label":"消息时间近似","mathml":"<mrow><mi>T</mi><mo>≈</mo><mi>α</mi><mo>+</mo><mfrac><mi>S</mi><mi>B</mi></mfrac></mrow>","explanation":"α 与 B 依消息、拓扑、协议、并发及 NCCL 版本变化。"}],
+      "workedExamples":[{"title":"八 rank 的理想 ring 流量","given":"P=8，单 rank 张量 S=16 MiB，按简化 ring AllReduce 发送量模型。","steps":["每 rank 发送估计=2×(8−1)/8×16 MiB。","=28 MiB。","不包含算法选择差异、协议和物理事务额外开销。"],"conclusion":"模型提供通信量级，不说明该次调用实际采用 ring。"}],
+      "table":{"caption":"Collective 语义与实现假设","headers":["层面","需确认","不可假定"],"rows":[["参与","rank、顺序、count、dtype","部分 rank 可跳过调用"],["完成","stream/同步边界","host 返回即设备完成"],["算法","版本、拓扑和消息尺寸","NCCL 必走 ring 或 tree"],["性能","协议、并发、计时范围","点对点带宽等于 collective 带宽"]]},
+      "figure":{"src":"assets/chapters/c05-overview.svg","alt":"ring 和 tree 集合通信的抽象路径，以及延迟 alpha 与传输量除以带宽的成本模型。","caption":"算法路径为概念图；NCCL 具体选择依版本、消息和拓扑。"},
+      "lab":{"title":"实验 5.3：扫描 NCCL AllReduce 消息大小","goal":"观察消息大小和 rank 数对 collective 时间的影响，并避免把算法模型误作实际路径声明。","setup":["准备至少两个 GPU、匹配版本 NCCL Tests 和可用互联。","记录 GPU、驱动、CUDA、NCCL、rank 映射和拓扑。","可用纯 Python 标准库运行 `python3 assets/chapters/c05/collective_cost_model.py --ranks 8 --bytes 16777216 --alpha-us 5 --bandwidth-gbps 50` 复算两个理想模型；参数均为显式教学输入。"],"steps":["先用官方测试工具确认 communicator 与环境正常。","按多种消息大小运行 AllReduce，保存每轮结果和测试命令。","分别报告延迟、有效带宽和算法级 ring 估算字节。","如启用 NCCL 日志/Profiler，按文档解释算法或 protocol 证据。","改变 rank 数或拓扑映射，重复测试并记录未控干扰。","把工具估算与 NCCL 测量分栏保存；只有日志/文档证据足够时才陈述实际算法。"],"acceptance":["所有 rank 调用顺序及参与参数一致，结果校验通过。","测试数据绑定 exact NCCL/设备/拓扑版本。","ring/tree 只在确有证据时描述为实际路径。","估算输入、单位和公式可复算，且不被误填为测量数据。"],"limitations":"共享集群负载、拓扑和环境变量影响结果；理论发送量不等于计数器物理流量。"},
+      "exercises":[{"question":"P=4、S=20 MiB，按简化 ring 模型估算每 rank 发送字节。","answer":"2×(3/4)×20=30 MiB。忽略协议与实际实现差异。"},{"question":"小消息的 AllReduce 时间几乎不随 S 变化，可能说明什么？","answer":"固定延迟/启动成本 α 占主导；需扫描更大消息并控制 rank、拓扑和调用边界验证。"}]
+    },
+    {
+      "id":"5.4","title":"通信与 GEMM 的耦合：EP 场景","purpose":"从 token 路由、专家计算和返回路径分析 collective 与矩阵计算的共同关键路径。",
+      "sections":[
+        {"heading":"5.4.1 专家并行的数据路径","paragraphs":["专家并行将 token 表示路由到分布于多个设备的专家。典型路径包括 gate/top-k 选择、token dispatch、专家 GEMM/MLP、结果 combine；其中 dispatch/combine 可能需要 all-to-all 或相关通信操作。具体框架实现和通信库选择因版本与模型结构而异。","路由分布决定每个专家的 token 数，负载不均会让少数设备成为 straggler。平均 token 数不足以描述尾部：记录每 expert/rank 的计数分布、容量限制、padding/drop 规则和通信字节，确保性能比较没有改变模型语义。"]},
+        {"heading":"5.4.2 GEMM tile 与通信量的耦合","paragraphs":["专家 GEMM 的 M 维常受分配到该专家的 token 数影响，token 数偏小会造成 tile 填充和低并行度；若先聚合 token 再计算，路由重排和 padding 也会增加读写。通信缓冲与 GEMM 输入布局需要协调，转换可能是计算前的隐藏成本。","可以对 token 分组或按专家批量化提高矩阵效率，但会改变排队、缓冲容量和延迟。高吞吐批处理与低延迟在线请求目标可能冲突；同一实验必须固定 batch、路由分布、质量、容量策略和 SLO。"]},
+        {"heading":"5.4.3 通信重叠的必要条件","paragraphs":["分块 dispatch 可在一部分 token 到达后启动对应专家计算，从而尝试重叠通信和 GEMM；这要求数据依赖正确、缓冲可复用且同步协议可靠。单纯将通信和计算放到不同 stream 不会自动保证有效重叠，也可能争用 SM、显存或链路。","时间线中分别标记通信发起、数据 ready、专家 kernel、combine 和 rank barrier；比较重叠前后总关键路径。若较快专家等慢 rank，通信或计算局部加速都可能被 straggler 抵消。"]}],
+      "equations":[{"label":"EP 总路径的概念账本","mathml":"<mrow><mi>T</mi><mo>≈</mo><msub><mi>T</mi><mi>dispatch</mi></msub><mo>+</mo><msub><mi>T</mi><mi>expert GEMM</mi></msub><mo>+</mo><msub><mi>T</mi><mi>combine</mi></msub></mrow>","explanation":"串行模型；存在重叠时应按时间线关键路径计算，而非直接相加。"}],
+      "workedExamples":[{"title":"dispatch/GEMM/combine 账本","given":"教学假设：dispatch 0.8 ms、专家 GEMM 1.2 ms、combine 0.6 ms，先假设三段串行。","steps":["总路径时间=0.8+1.2+0.6=2.6 ms。","理想完全重叠的 dispatch 与 GEMM 只可作为候选上限，不能直接把 0.8 ms 全部减掉。","若 rank 等待或竞争使 GEMM 变慢，端到端可能无净收益。"],"conclusion":"使用 trace 读取实际并行区间与关键路径，而不靠阶段时间简单相加。"}],
+      "table":{"caption":"EP 瓶颈诊断维度","headers":["阶段","症状","验证"],"rows":[["路由/dispatch","大量重排或 all-to-all 等待","rank 级通信时间、token 分布"],["专家 GEMM","小 tile/低利用、时间差异","每 expert shape 与 kernel 指标"],["combine","返回聚合和同步长尾","各 rank 完成时间与消息量"],["重叠","局部重叠但总时延不降","完整关键路径、资源争用"]]},
+      "figure":{"src":"assets/chapters/c05-overview.svg","alt":"专家并行中 token 经 dispatch 通信、专家 GEMM 计算、combine 通信返回的路径。","caption":"EP 路径概念示意；具体框架 API、collective 和路由策略需按版本验证。"},
+      "lab":{"title":"实验 5.4：拆分专家并行关键路径","goal":"以固定 token 路由和 shape 观察 dispatch、GEMM、combine 的时间与负载均衡。","setup":["使用可运行的 EP 示例或可控模拟 workload，注明实际或模拟。","记录模型、rank 映射、通信库、框架和硬件版本。"],"steps":["固定输入 token 数与路由分布，保存每 expert/rank token 计数。","分别测量或 trace dispatch、专家 GEMM 和 combine。","检查每个 rank 的 GEMM shape、padding、buffer 与通信字节。","尝试一项重叠/分块方案并验证 event 依赖与正确性。","比较总关键路径、尾部 rank 和局部阶段耗时，不只比较 kernel 平均值。"],"acceptance":["模型输出语义和路由容量规则不变。","通信与 GEMM 时间分段及 rank 映射可复核。","重叠收益以端到端关键路径确认，说明资源竞争和尾部。"],"limitations":"EP 性能强依模型路由和框架实现；模拟数据不能冒充目标集群实测。"},
+      "exercises":[{"question":"假设 8 个 rank 的专家 GEMM 时间为 1.0、1.1、1.0、1.0、1.0、1.2、1.0、2.0 ms，同步阶段至少会受到什么影响？","answer":"2.0 ms 的慢 rank 可能成为 barrier/collective 完成的尾部限制。需检查该 rank 的 token 数、通信、设备争用和 GEMM shape。"},{"question":"dispatch 与 GEMM 在 trace 上部分重叠，是否就能断定总时延降低？","answer":"不能。需比较完整路径，确认重叠节省大于资源争用、额外同步和尾部等待的成本。"}]
+    },
+    {
+      "id":"5.5","title":"国产对照：muBLAS / CNNL / MXNN / TopsAten / ATB","purpose":"建立严谨的异构算子库和通信组件对照方法，避免无版本 SKU 断言。",
+      "sections":[
+        {"heading":"5.5.1 名称、组件与责任边界","paragraphs":["muBLAS、CNNL、MXNN、TopsAten、ATB 等名称对应厂商生态中的不同算子库、框架适配或服务组件。名称不一定表示相同抽象层，也不能据此推断它们与 cuBLAS、cuDNN 或 NCCL 一一对应。先从官方产品文档确定组件边界与支持设备。","对每个库记录函数/API、数据类型、张量布局、workspace、同步契约、错误模型和所支持的框架版本。对 proprietary stack comparisons 必须核对 exact vendor version、产品/设备 SKU 和依赖，不提供未验证的性能排名或 API 语义。"]},
+        {"heading":"5.5.2 迁移与功能差异","paragraphs":["跨库移植时逐算子验证数学语义、广播、舍入、布局、支持的 shape 和边界处理。即使接口参数同名，默认精度、累加、workspace 规则和失败方式可能不同。以官方 API reference 和 release notes 为准，缺失信息列为待确认。","模型迁移还需检查融合规则、动态 shape、图编译、量化校准、通信后端和部署容器。通过一两个算子单测不代表整个网络已兼容；建立功能覆盖矩阵并包含数值回归和故障回退。"]},
+        {"heading":"5.5.3 有效比较的实验设计","paragraphs":["性能比较采用相同数学工作、shape 分布、batch、输入输出类型、数值/模型质量门、并发数和测量边界。记录每栈的驱动、固件、编译器、库、框架、通信组件和运行选项；将首次加载/编译与稳态运行分开。","如果某厂商公开 benchmark，复述时保留该厂商报告的设备和配置，不能移植为其它 SKU 的结论。自行测量应有多轮原始样本、置信区间或分布摘要，并说明共享资源、功耗和系统负载。"]}],
+      "equations":[{"label":"跨栈性能比较的归一化指标","mathml":"<mrow><mi>X</mi><mo>=</mo><mfrac><mrow><mi>valid completed work</mi></mrow><mrow><mi>same measured interval</mi></mrow></mfrac></mrow>","explanation":"有效工作和测量窗口需同口径；错误或未满足质量门的输出不能计入。"}],
+      "workedExamples":[{"title":"同口径吞吐检查","given":"栈 A 在 10 s 内完成 120,000 个有效请求；栈 B 完成 132,000 个，但 2% 结果未通过质量门，假设质量失败请求不计有效。","steps":["A 有效吞吐=120,000/10=12,000 requests/s。","B 有效请求=132,000×0.98=129,360。","B 有效吞吐=129,360/10=12,936 requests/s，仍须确认延迟和错误率门。"],"conclusion":"有效吞吐需按质量门计数，不可仅比较完成数。"}],
+      "table":{"caption":"跨厂商库对比最小记录项","headers":["类别","记录信息","结论边界"],"rows":[["设备/软件","SKU、驱动、固件、库版本","只覆盖该组合"],["语义","dtype、layout、错误/同步","按官方 API 合同"],["工作负载","shape 分布、质量门、并发","相同输入和有效工作"],["性能","原始样本、计时边界、干扰","不从产品系列外推"]]},
+      "figure":{"src":"assets/chapters/c05-overview.svg","alt":"不同厂商算子库、框架适配与通信库在软件栈中需要逐层核验的比较框架。","caption":"组件名称和关系需按具体厂商发行版确认，图中不表示等价产品。"},
+      "lab":{"title":"实验 5.5：构建算子库跨栈比较矩阵","goal":"针对一个固定算子整理两种软件栈的功能契约、正确性与同口径性能证据。","setup":["仅使用可合法访问的厂商设备和官方公开 SDK/API 文档。","确定代表 shape、dtype、数值阈值及有效工作计数规则。"],"steps":["记录两栈精确 vendor、设备、驱动、编译器、库和框架版本。","查明接口数学语义、layout、workspace、同步及错误行为。","实现相同输入输出测试并验证数值误差、边界和异常 shape。","分别测冷启动与稳态、库调用与端到端时间，保存原始样本。","对比有效吞吐、质量和 SLO；未知或不等价项不作排名。"],"acceptance":["功能、质量和性能指标具有相同测量口径。","比较矩阵给出官方来源和精确版本。","结论明确限定 SKU、软件组合和未覆盖工作负载。"],"limitations":"厂商工具与数据格式可能不同，部分内部算法不可观测；不以品牌名称推断可比性。"},
+      "exercises":[{"question":"一个公开 benchmark 报告某库快 2 倍，能否推广到该厂商所有 SKU？","answer":"不能。该结论只对应报告的设备、版本、shape、精度和测量方法；其他 SKU/版本需重新验证。"},{"question":"两库输出误差不同，性能比较应如何处理？","answer":"先确认双方都满足预先定义的数值/质量门；否则不作为等价实现比较。报告误差和有效吞吐，不用性能抵消质量失败。"}]
+    }
+  ],
+  "chapterProject":{"title":"综合项目：拆解一次 GEMM + AllReduce 或 EP 关键路径","deliverables":["绘制算子调用、layout 转换、workspace 和同步边界。","提供 NCCL collective 的 rank/参数/版本与拓扑信息。","对 ring/tree 或通信—计算重叠给出理论模型和限定假设。","提交目标设备上的原始时间样本、Profiler 时间线和有效吞吐。","若比较厂商库，提供 exact vendor/version/设备及官方 API/支持矩阵来源。"],"rubric":[["语义正确","25%","库、collective、rank 与数据布局契约完整。"],["模型与单位","25%","工作量、字节和时间量纲一致。"],["实测归因","25%","关键路径证据覆盖通信、计算和隐藏成本。"],["版本与复现","25%","精确环境、配置、原始结果和限制清楚。"]]},
+  "references":[{"title":"NVIDIA cuBLAS Documentation","url":"https://docs.nvidia.com/cuda/cublas/","use":"GEMM API、数据类型、算法和工作区；以目标版本文档为准。"},{"title":"NVIDIA cuDNN Documentation","url":"https://docs.nvidia.com/deeplearning/cudnn/","use":"DNN 算子、支持矩阵与 API 行为；核对精确版本。"},{"title":"NVIDIA NCCL User Guide","url":"https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/","use":"collective 语义、communicator、环境与执行约束。"},{"title":"NVIDIA NCCL Tests","url":"https://github.com/NVIDIA/nccl-tests","use":"官方测试工具源码与使用方式；运行版本与配置需记录。"},{"title":"NVIDIA Nsight Systems User Guide","url":"https://docs.nvidia.com/nsight-systems/UserGuide/index.html","use":"系统时间线和通信/计算重叠诊断。"},{"title":"NVIDIA CUTLASS Documentation","url":"https://docs.nvidia.com/cutlass/latest/","use":"GEMM 与融合 kernel 实现和 tile 抽象参考。"},{"title":"昇腾官方文档中心","url":"https://www.hiascend.com/document","use":"ATB/CANN 相关算子与框架接口资料；核对准确发行版本。"},{"title":"寒武纪官方入口","url":"https://www.cambricon.com/","use":"CNNL/NeuWare 产品资料入口；以精确 API 与版本文档为准。"},{"title":"摩尔线程 MUSA 开发者门户","url":"https://developer.mthreads.com/","use":"muBLAS/muDNN 等相关开发资料入口；核对 SDK 和库版本。"},{"title":"沐曦开发者门户","url":"https://developer.metax-tech.com/","use":"MXNN/MXMACA 相关开发资料入口；核对目标设备与发行版。"},{"title":"燧原官方入口","url":"https://www.enflame-tech.com/","use":"TopsAten/TopsCC 相关资料入口；需在目标版本官方发行文档中确认产品范围。"}],
+  "editorialNote":"库启发式、workspace、collective 路径与支持矩阵随精确版本、设备和输入变化。muBLAS、CNNL、MXNN、TopsAten、ATB 等 proprietary stack 对比应引用厂商官方 exact-version 文档并在目标 SKU 实测；本章公式为明确假设下的模型，不是 benchmark。"
+}

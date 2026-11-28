@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" role="img" aria-labelledby="title desc">
+  <title id="title">Triton block 程序与融合数据流</title>
+  <desc id="desc">上半部分展示 program id 对应逻辑 block，最后一个 block 通过 mask 屏蔽越界元素；下半部分展示从逐元素运算到 softmax、矩阵乘和归一化的 tile 数据流。</desc>
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;fill:#162a43}
+      .h{font-size:27px;font-weight:700}.s{font-size:18px;font-weight:600}.t{font-size:16px}
+      .small{font-size:14px}.tile{stroke:#315b7d;stroke-width:2}
+      .line{stroke:#315b7d;stroke-width:3;fill:none}.dash{stroke:#a24a00;stroke-width:2;stroke-dasharray:7 6}
+    </style>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#315b7d"/>
+    </marker>
+  </defs>
+  <rect width="1280" height="720" fill="#f7fafc"/>
+  <text x="54" y="58" class="h">Triton：从逻辑索引到 tile 数据流</text>
+  <text x="56" y="96" class="s">一维 block 映射（概念示例：N = 1000，B = 256）</text>
+  <g transform="translate(60 130)">
+    <g class="t" text-anchor="middle">
+      <rect x="0" y="0" width="250" height="86" rx="8" fill="#d9eaf7" class="tile"/>
+      <text x="125" y="34" class="s">pid = 0</text><text x="125" y="61">索引 0–255</text>
+      <rect x="280" y="0" width="250" height="86" rx="8" fill="#d9eaf7" class="tile"/>
+      <text x="405" y="34" class="s">pid = 1</text><text x="405" y="61">索引 256–511</text>
+      <rect x="560" y="0" width="250" height="86" rx="8" fill="#d9eaf7" class="tile"/>
+      <text x="685" y="34" class="s">pid = 2</text><text x="685" y="61">索引 512–767</text>
+      <rect x="840" y="0" width="300" height="86" rx="8" fill="#fff0d9" class="tile"/>
+      <text x="990" y="34" class="s">pid = 3 · 尾块</text><text x="990" y="61">有效 768–999</text>
+    </g>
+    <g transform="translate(840 104)">
+      <rect x="0" y="0" width="232" height="27" fill="#4a8f69"/>
+      <rect x="232" y="0" width="68" height="27" fill="#f2c6a0"/>
+      <text x="116" y="54" text-anchor="middle" class="small">mask = true</text>
+      <text x="266" y="54" text-anchor="middle" class="small">false</text>
+      <text x="150" y="78" text-anchor="middle" class="small">无效 lane 不得越界读写</text>
+    </g>
+    <path d="M0 103H810" class="line" marker-end="url(#arrow)"/>
+    <text x="405" y="127" text-anchor="middle" class="small">offset = pid × B + arange(B)</text>
+  </g>
+  <line x1="54" y1="375" x2="1226" y2="375" stroke="#c7d4df" stroke-width="2"/>
+  <text x="56" y="419" class="s">同一 tile 组织可以承载不同计算；公式、归约轴与 mask 仍由算子定义</text>
+  <g transform="translate(70 462)">
+    <rect x="0" y="0" width="245" height="150" rx="12" fill="#e1f1e7" class="tile"/>
+    <text x="122" y="34" text-anchor="middle" class="s">逐元素融合</text>
+    <text x="122" y="72" text-anchor="middle" class="t">a tile + b tile</text>
+    <text x="122" y="103" text-anchor="middle" class="t">→ 激活 → 输出 tile</text>
+    <text x="122" y="132" text-anchor="middle" class="small">避免不必要的中间物化</text>
+    <path d="M260 75H315" class="line" marker-end="url(#arrow)"/>
+    <rect x="330" y="0" width="245" height="150" rx="12" fill="#e9e3f7" class="tile"/>
+    <text x="452" y="34" text-anchor="middle" class="s">归约 / softmax</text>
+    <text x="452" y="72" text-anchor="middle" class="t">行 max → exp → sum</text>
+    <text x="452" y="103" text-anchor="middle" class="t">稳定归一化与 mask</text>
+    <text x="452" y="132" text-anchor="middle" class="small">注意数值顺序与全 mask 行</text>
+    <path d="M590 75H645" class="line" marker-end="url(#arrow)"/>
+    <rect x="660" y="0" width="245" height="150" rx="12" fill="#dcecf4" class="tile"/>
+    <text x="782" y="34" text-anchor="middle" class="s">矩阵乘 tile</text>
+    <text x="782" y="72" text-anchor="middle" class="t">A[BM×BK] × B[BK×BN]</text>
+    <text x="782" y="103" text-anchor="middle" class="t">K 维分块累加</text>
+    <text x="782" y="132" text-anchor="middle" class="small">tile 尺寸影响复用与资源</text>
+    <path d="M920 75H975" class="line" marker-end="url(#arrow)"/>
+    <rect x="990" y="0" width="150" height="150" rx="12" fill="#fff0d9" class="tile"/>
+    <text x="1065" y="34" text-anchor="middle" class="s">Norm</text>
+    <text x="1065" y="72" text-anchor="middle" class="t">行统计</text>
+    <text x="1065" y="103" text-anchor="middle" class="t">scale / bias</text>
+    <text x="1065" y="132" text-anchor="middle" class="small">逐行边界</text>
+  </g>
+  <text x="56" y="674" class="small">教学概念图：block 是逻辑程序 tile，不等同于固定硬件 warp 或线程数量。</text>
+</svg>

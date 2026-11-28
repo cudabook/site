@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 1,
+  "chapterId": "c04",
+  "title": "编译器与 IR",
+  "subtitle": "沿源代码、虚拟指令和机器指令的下降链追踪性能约束，并把编译目标、资源报告与可移植性联系起来。",
+  "estimatedStudyHours": 6,
+  "readingGuide": "先建立 .cu 到 PTX 再到 SASS 的概念链，理解编译目标和机器映像选择；再用 ptxas 资源报告与反汇编解释寄存器、共享内存和发射；最后阅读 tile 级 IR 与其他厂商工具栈。每一层的输出都不是完整性能解释，需以精确 CUDA/编译器版本及运行设备验证。",
+  "outcomes": [
+    "解释 CUDA 源码、PTX 和 SASS 的抽象层次与编译/运行时关系。",
+    "区分 -arch、-code、虚拟架构与真实架构机器代码的作用。",
+    "利用 ptxas 资源用量和反汇编提出 occupancy、spill 与指令路径假设。",
+    "从 SASS 中识别访存、分支、同步和矩阵运算指令类别并谨慎归因。",
+    "说明 tile 级 IR/CuTe 抽象为何可表达映射和布局，且不自动保证速度。",
+    "对 BRCC、TopsCC、MagicMind、CANN 等专有编译栈按精确版本和官方文档验证。"
+  ],
+  "prerequisites": [
+    "具备 CUDA/C++ kernel 基础，理解编译器、链接、汇编和寄存器。",
+    "能读取十六进制或简单指令列表，理解矩阵 tile、warp 和共享内存。",
+    "实验建议安装与设备兼容的 CUDA Toolkit、Nsight Compute 和反汇编工具。"
+  ],
+  "roadmap": [
+    ["1 · 编译下降","区分源级、虚拟指令与设备机器码。"],
+    ["2 · 目标选择","理解架构 flags、fatbinary 与部署兼容。"],
+    ["3 · 资源与指令","解释编译报告、spill 和 SASS 执行路径。"],
+    ["4 · 高层抽象","比较 tile IR 与厂商编译栈的可验证边界。"]
+  ],
+  "notation": [
+    ["PTX","CUDA 虚拟 ISA；其版本和目标约束须与 CUDA 工具链对应。"],
+    ["SASS","NVIDIA GPU 的机器指令表示；具体 disassembler 与架构支持依工具版本。"],
+    ["sm_XY","CUDA 中具体计算能力目标的写法示例；精确可用目标以 nvcc 版本文档为准。"],
+    ["寄存器/thread","编译报告中的每线程寄存器使用量；实际分配可能按硬件粒度取整。"],
+    ["spill","寄存器压力导致值溢出到 local memory 等存储的编译行为；需检查生成代码和指标。"],
+    ["IR","编译器中间表示；层级和语义由具体编译器定义。"]
+  ],
+  "sections": [
+    {
+      "id":"4.1","title":".cu → PTX → SASS：三级下降","purpose":"建立编译产物之间的关系，避免把中间表示误当成最终执行指令。",
+      "sections":[
+        {"heading":"4.1.1 源码到 PTX","paragraphs":["CUDA C++ 源文件先经过前端解析、模板展开和设备代码生成，输出可作为虚拟 ISA 的 PTX 或其他中间产物。PTX 保留相对高层的线程、内存和运算语义，由 ptxas 或驱动 JIT 等路径进一步面向目标 GPU 生成机器码。编译路径取决于构建选项和打包映像。","同一源码可能因宏、模板、优化级别、架构目标和编译器版本生成不同 PTX。查看 PTX 有助于发现向量化、谓词、循环展开和数学类型，但它不是设备上每条最终指令的忠实列表，不能单独用来计算真实发射次数。"]},
+        {"heading":"4.1.2 PTX 到 SASS 与 JIT","paragraphs":["PTX 由目标架构后端转换为机器指令，寄存器分配、指令选择、调度及具体管线映射在此阶段体现。若二进制包含与设备匹配的机器代码，运行时通常可以直接装载该代码；若仅有兼容 PTX，驱动可能在运行时 JIT 编译。准确选择规则应核对 CUDA Programming Guide 和编译器文档。","SASS 是更接近执行硬件的表示，但反汇编仍需结合控制流、指令依赖、缓存行为和 profiler。看到一条 load 不代表一次 HBM 事务，看到矩阵指令也不代表其已饱和；机器代码回答“生成了什么”，计时和计数器回答“实际发生了什么”。"]},
+        {"heading":"4.1.3 中间产物的可复现性","paragraphs":["保留 PTX、SASS、编译命令、编译器版本和目标 flags，才能复现同一分析。可使用 nvcc 输出 PTX 或 cubin，并用 cuobjdump/nvdisasm 等官方工具检查；具体开关与适用格式随 Toolkit 版本变化，运行前查命令行帮助。","框架 JIT、运行时链接和动态库可能另外生成或选择设备代码。静态检查某个 .cu 输出不一定就是生产进程实际加载的模块；可结合 profiler 的 kernel 名称、模块信息和部署二进制定位真实产物。"]}],
+      "equations":[{"label":"编译与执行映射链","mathml":"<mrow><mi>source</mi><mo>→</mo><mi>PTX</mi><mo>→</mo><mi>SASS</mi><mo>→</mo><mi>device execution</mi></mrow>","explanation":"概念性流程；工具链可能包含额外 IR、链接和 JIT 阶段。"}],
+      "workedExamples":[{"title":"核对三级乘加计数口径","given":"一个单线程循环执行 16 次 a[i]=a[i]+b[i]*c[i]，假设编译未融合也未向量化。","steps":["数学操作数=16 次乘法+16 次加法=32 FLOPs。","若融合为 FMA 指令，机器指令数可能是 16 条，但按 FLOPs 仍计 32。","若编译器向量化、展开或消除工作，须从实际生成代码确认指令数。"],"conclusion":"源级操作量和机器指令条数是不同口径。"}],
+      "table":{"caption":"各层产物能回答的问题","headers":["产物","可观察内容","不能单独证明"],"rows":[["CUDA C++","算法、模板、数据类型","最终指令与寄存器分配"],["PTX","虚拟指令与部分优化","目标 GPU 的确切 SASS"],["SASS","机器指令选择","实际带宽、延迟或执行利用率"],["Profiler","实际运行指标/时间线","未采集路径或普遍化性能"]]},
+      "figure":{"src":"assets/chapters/c04-overview.svg","alt":"CUDA 源码经过 PTX、目标机器码与运行时装载的编译下降流程。","caption":"示意链省略前端、链接和 JIT 等细节；具体流程依工具链版本与构建参数。"},
+      "lab":{"title":"实验 4.1：保存并比较 PTX 与 SASS","goal":"从同一 kernel 源码提取中间表示和机器码，并将代码观察与运行数据分离。","setup":["使用目标设备支持的 CUDA Toolkit，记录 nvcc 与反汇编工具版本。","选取简单向量运算及含边界谓词的 kernel。"],"steps":["用默认优化选项构建并保存编译命令和 PTX。","从设备二进制提取对应 SASS，确认 kernel 名与目标架构。","逐项对照 load/store、分支、FMA 等指令类别，不推断物理事务数。","在设备运行并用 profiler 记录实际执行时间和支持的资源指标。","更改一个编译目标或优化选项后再次提取，比较差异及正确性。"],"acceptance":["所有产物对应同一源码、编译器版本和明确目标。","区分数学 FLOPs、PTX 指令和 SASS 指令计数。","性能结论有实测，不以静态指令数替代时间。"],"limitations":"优化器可能重写代码，反汇编依赖工具对目标架构的支持；源码微基准不代表应用路径。"},
+      "exercises":[{"question":"PTX 中有一条 load，能否断定运行时恰有一次 HBM 读取？","answer":"不能。缓存命中、合并事务、重放、访问合并和调度均可能改变物理流量；需查目标设备计数器。"},{"question":"一个 FMA 机器指令按 FLOP 计数是多少？","answer":"通常将一次乘法加一次加法计为 2 FLOPs；应在报告中声明该约定。"}]
+    },
+    {
+      "id":"4.2","title":"-arch 与多架构编译：no kernel image 的成因","purpose":"理解虚拟目标、机器目标和 fatbinary 部署之间的关系，并定位映像不兼容错误。",
+      "sections":[
+        {"heading":"4.2.1 -arch 与 -code 的目标角色","paragraphs":["nvcc 的架构选项决定设备代码生成目标与兼容映像，常见配置区分虚拟架构 compute_XY 和真实架构 sm_XY。-arch 常指定虚拟架构前端目标，-code 控制嵌入的机器代码或 PTX 目标；具体选项展开和默认值依 Toolkit 版本，必须查当前 nvcc 文档。","只生成目标 A 的 SASS，若部署设备没有可执行兼容映像且无可用 PTX 回退，可能在 launch 时报告 no kernel image is available。反过来，包含 PTX 不保证旧驱动能 JIT 较新 PTX；驱动、工具链和硬件的兼容矩阵同样重要。"]},
+        {"heading":"4.2.2 fatbinary 与部署覆盖","paragraphs":["fatbinary 可在同一程序中携带多个架构机器映像以及 PTX，以覆盖一组目标 GPU。增加目标能提高部署覆盖，但会增大二进制、构建时间和测试矩阵；并非任意新旧设备组合都可由一个 PTX 版本跨越。","部署检查应查看实际发布二进制中包含的目标，而非只看构建脚本意图。容器可能加载另一份动态库或缓存 JIT 产物；在每类目标设备上执行最小 kernel 启动，确认实际映像选择和错误信息。"]},
+        {"heading":"4.2.3 版本兼容的分层检查","paragraphs":["CUDA Toolkit 的编译器支持哪些架构、驱动支持哪些 PTX/JIT 能力、设备支持什么计算能力，是相互关联但不同的问题。工具链更新可能新增目标，也可能停止支持旧目标；驱动兼容性有自己的规则。引用文档时注明具体 Toolkit/driver 版本。","可用 cuobjdump 等工具列出二进制映像，结合运行时设备属性确认匹配。若只有 PTX，则记录 JIT 是否发生及首次启动是否含编译成本；生产冷启动和稳态 benchmark 需要分别处理。"]}],
+      "equations":[{"label":"可运行映像条件","mathml":"<mrow><mi>device image</mi><mo>∈</mo><mi>binary targets</mi><mo>∨</mo><mi>compatible PTX and JIT</mi></mrow>","explanation":"概念条件；兼容规则由具体架构、编译目标和驱动版本决定。"}],
+      "workedExamples":[{"title":"目标覆盖检查","given":"应用二进制包含 sm_A 的机器码和 compute_B 的 PTX；部署 GPU 需要目标 sm_C。","steps":["检查官方兼容规则判断 sm_A 是否可用，不凭字母/编号关系猜测。","若不匹配，确认 compute_B PTX 能否由部署驱动识别并 JIT 到 sm_C。","在目标机器运行小 kernel，并单独测首次与后续 launch。"],"conclusion":"是否兼容必须查版本矩阵并在目标设备验证。"}],
+      "table":{"caption":"no kernel image 的排查层次","headers":["层次","检查项","典型证据"],"rows":[["设备","compute capability/设备识别","运行时设备属性"],["构建","-arch/-code/包含目标","构建日志与 nvcc 文档"],["二进制","fatbinary 内机器码/PTX","官方二进制检查工具"],["运行","驱动 JIT/加载日志","目标机最小 launch 测试"]]},
+      "figure":{"src":"assets/chapters/c04-overview.svg","alt":"不同设备架构从 fatbinary 中选择机器码，或使用兼容 PTX 经驱动 JIT 的示意。","caption":"映像选择需依据 CUDA 版本兼容规则；图中不承诺任意前向/后向兼容。"},
+      "lab":{"title":"实验 4.2：检查二进制架构覆盖","goal":"列出一个 CUDA 二进制内的架构映像，并验证目标设备能否加载 kernel。","setup":["记录 nvcc、驱动和 GPU 计算能力；使用发布构建同一工具链。","准备官方支持的 cuobjdump 或等效 NVIDIA 工具。"],"steps":["查看构建配置中的 -arch/-code 展开参数和编译日志。","列出生成二进制包含的 cubin/PTX 目标。","在每个可用测试设备查询计算能力并对照当前兼容文档。","运行只含一次 kernel launch 的验证程序并保存完整错误。","将首次 launch 与预热后时间分开，识别可能的 PTX JIT。"],"acceptance":["能解释二进制实际包含哪些目标，而非只陈述配置文件。","no kernel image 错误检查覆盖设备、构建、二进制和驱动层。","兼容性结论绑定精确 CUDA/driver 版本。"],"limitations":"实验机不能代表未测试 SKU；JIT 行为和目标支持随 CUDA 版本变化。"},
+      "exercises":[{"question":"构建时指定一个 sm 目标，部署到其他计算能力设备失败，优先检查什么？","answer":"检查实际 fatbinary 目标、设备 compute capability、PTX 是否包含且驱动能否 JIT，以及工具链/驱动版本兼容。"},{"question":"为什么只包含 PTX 的程序首次运行可能更慢？","answer":"驱动可能在运行时进行 JIT 编译并缓存生成代码；首次冷启动应与稳态性能分开测量。"}]
+    },
+    {
+      "id":"4.3","title":"PTX 该看懂什么：寄存器、smem、occupancy","purpose":"使用编译器资源报告解释候选驻留限制，避免把资源数字直接等同于性能。",
+      "sections":[
+        {"heading":"4.3.1 ptxas 资源报告","paragraphs":["nvcc 的 ptxas 详细输出可报告寄存器数、shared memory、常量内存和 spill 等信息，选项名称与格式以所用 Toolkit 文档为准。报告描述特定编译目标、kernel、编译选项，不是所有设备的固定资源需求。","每线程寄存器数乘 block 线程数可形成粗略 CTA 资源账本；硬件按特定分配粒度和上限分配，故简单相乘不能精确得到驻留 CTA 数。还须考虑 shared memory、warp/block 限额和架构保留资源。"]},
+        {"heading":"4.3.2 PTX 的局部状态与 spill","paragraphs":["PTX 中寄存器变量是虚拟寄存器，后端最终映射到有限物理寄存器。寄存器压力高时，编译器可能增加 spill load/store 或重新计算；PTX 的局部变量数量不能直接当作硬件寄存器数。需看 ptxas 报告与最终机器码。","限制寄存器可能增加理论驻留 warp，却也可能导致更多 spill 和访存，令总时间变长。使用 launch bounds 或 max register 参数前先测目标 kernel，检查 local memory 事务、寄存器数及正确性，不能为最大 occupancy 而牺牲数据复用。"]},
+        {"heading":"4.3.3 occupancy 计算的条件","paragraphs":["occupancy calculator 根据目标 SM 限额、block 线程数、寄存器和 shared memory 估算理论活跃 warp。其输出依目标架构版本，未建模的调度、并发程序和动态资源条件可能使实际可用并行度不同。工具中的 occupancy 不是执行单元“忙碌百分比”。","可以用资源报告找出限制：每增加一个 CTA 所需资源跨越分配台阶，驻留数可能突降。随后用 profiler 对照 stall、warp 活跃和执行时间，判断该限制是否真的影响关键路径；低 occupancy 的短依赖链未必能靠调高数字解决。"]}],
+      "equations":[{"label":"粗略每 CTA 寄存器需求","mathml":"<mrow><msub><mi>R</mi><mi>CTA,raw</mi></msub><mo>=</mo><msub><mi>R</mi><mi>thread</mi></msub><mo>×</mo><msub><mi>N</mi><mi>threads/block</mi></msub></mrow>","explanation":"原始估算不包含寄存器分配粒度、硬件保留和其它资源限制。"}],
+      "workedExamples":[{"title":"寄存器账本的第一步","given":"假设 ptxas 报告 40 registers/thread，block 含 256 threads；寄存器单位按 32-bit 计。","steps":["原始 CTA 需求估算=40×256=10,240 个 32-bit 寄存器单位。","若两个 CTA 则原始需求为 20,480 个单位。","具体驻留数还需目标 SM 容量、分配粒度、shared memory 和 block/warp 上限。"],"conclusion":"乘法是资源预算起点，不是 occupancy 的完整计算。"}],
+      "table":{"caption":"编译资源报告的解释边界","headers":["报告项","用途","后续验证"],"rows":[["registers/thread","判断寄存器压力","占用模型、机器码与 spill"],["shared memory/block","检查 CTA 资源预算","静态/动态用量与驻留限制"],["spill/local memory","识别寄存器溢出可能","实际 local-memory 指令/计数器"],["theoretical occupancy","资源约束下的上限","实际 active warps 与总耗时"]]},
+      "figure":{"src":"assets/chapters/c04-overview.svg","alt":"ptxas 报告中的寄存器和共享内存资源进入驻留限制模型的示意。","caption":"驻留上限由多个资源共同决定，图中比例不是特定 GPU 规格。"},
+      "lab":{"title":"实验 4.3：资源报告与 occupancy 交叉验证","goal":"用编译器报告建立资源预算，并检查资源变化是否对应实测性能变化。","setup":["选择两个计算相同但中间变量生存期不同的 CUDA kernel。","使用目标 Toolkit 的 ptxas verbose 选项和 occupancy 工具/指标。"],"steps":["分别编译并保存寄存器、shared memory、spill 报告。","按 block 线程数计算寄存器原始需求并标出估算限制。","查询目标架构具体资源分配规则，不复用其它 GPU 常数。","在 Nsight Compute 查看理论/实际 occupancy、local memory 与 stall 指标。","重复计时并比较是否存在端到端收益，记录编译 flags。"],"acceptance":["资源报告关联到准确 kernel 与目标架构。","occupancy 解释包含所有已知资源约束及未建模项。","性能结论不以占用率单值替代。"],"limitations":"编译器输出及指标随版本变动；profiler 资源估算不一定等于多进程争用下实际驻留。"},
+      "exercises":[{"question":"40 registers/thread、256 threads/block 的原始寄存器需求是多少？","answer":"10,240 个 32-bit 寄存器单位；实际分配量还受分配粒度和设备限制。"},{"question":"把寄存器限制降低后 occupancy 上升但时间变慢，可能原因是什么？","answer":"新版本可能 spill 到 local memory、重算增加或失去数据复用。查看 ptxas spill、机器码和 profiler 流量，不能只看 occupancy。"}]
+    },
+    {
+      "id":"4.4","title":"SASS 该看懂什么：发射与 Tensor Core 指令","purpose":"从机器码指令类别提出可检验的发射和执行路径假设。",
+      "sections":[
+        {"heading":"4.4.1 指令类别与依赖","paragraphs":["SASS 反汇编可看到算术、load/store、分支、同步、特殊寄存器访问及矩阵运算相关指令。指令编码和助记符依 GPU 架构变化，阅读时使用匹配版本的官方工具和架构资料。静态统计总指令数不考虑指令是否执行、谓词活跃度或循环次数。","性能受发射吞吐、依赖链、寄存器重命名、执行管线及访存等待影响。两条相邻指令即便都算术，也可能有数据依赖；若下条等前条结果，单纯减少非关键指令不一定缩短关键路径。结合 profiler 的 stall/issue 指标和时间线分析。"]},
+        {"heading":"4.4.2 Tensor 指令与有效工作","paragraphs":["矩阵指令家族及其语义随架构迭代，必须按目标 GPU 和 CUDA/PTX 版本查询。看到相关 SASS 指令可说明编译器选择了矩阵路径，但不能证明 operand 持续就绪、矩阵管线饱和或计算量统计匹配。","验证时将指令使用、输入 tile 数、有效 FLOPs、格式转换、同步和性能放在一起。矩阵管线利用率低可能因小 shape、边界掩码、数据搬运或依赖，而不是缺少指令。工具对新架构指标支持不足时，应明确列出观测缺口。"]},
+        {"heading":"4.4.3 发射节奏与 profiler","paragraphs":["一个 SM 每周期可发射的指令数量和类别由架构决定，不能用通用“每周期指令数”概括所有 pipe。系统/计算 profiler 提供的 issue、active warp 和利用率指标应以对应版本 metric reference 解读，并注意采样及 replay 对时间的影响。","反汇编适合定位长循环、冗余地址计算、重复转换或未预期的全局访存；随后以 A/B 改动验证。不要通过手工删除一条指令就宣称提速，应确保机器码、正确性与完整 kernel 时间都发生对应变化。"]}],
+      "equations":[{"label":"静态指令计数不等于执行时间","mathml":"<mrow><mi>T</mi><mo>≠</mo><mfrac><mrow><mi>static instruction count</mi></mrow><mrow><mi>issue rate</mi></mrow></mfrac></mrow>","explanation":"依赖、分支、等待、缓存和并行发射使简单除法不足以预测时间。"}],
+      "workedExamples":[{"title":"循环展开对静态计数的解释","given":"循环体源码有 4 条概念操作，迭代 100 次；忽略分支与优化仅作静态数目演算。","steps":["未展开的源码循环静态体约 4 条指令，运行时重复执行约 400 条体操作。","若完全展开，反汇编可能出现约 400 条指令，也可能被优化合并或向量化。","两种机器码静态长度不同，运行时间还取决于依赖和执行管线。"],"conclusion":"静态代码体积与动态执行工作量需分开分析。"}],
+      "commonErrors":["将 SASS 指令条数直接换算成运行时间。","从出现矩阵指令就推断 Tensor Core 已饱和。","用别的架构助记符语义解释目标 SASS。"],
+      "figure":{"src":"assets/chapters/c04-overview.svg","alt":"SASS 指令流经过依赖、发射管线和 profiler 观测的分析流程。","caption":"指令类别到性能的映射依赖具体微架构和运行状态。"},
+      "lab":{"title":"实验 4.4：反汇编与计数器对照","goal":"识别一段计算 kernel 的机器指令类别，并验证静态观察是否对应动态指标。","setup":["使用当前目标 GPU 支持的编译器与反汇编工具。","选择向量 FMA 和矩阵乘两类短 kernel，避免比较不等工作量。"],"steps":["导出 cubin 并反汇编指定 kernel，保存工具版本和目标。","标注访存、算术、分支、同步和矩阵相关指令。","用 profiler 采集当前设备支持的动态指令/pipe 指标。","比较相同工作量的 event 时间和数学 FLOPs，不把静态数当动态数。","改变输入规模或布局，检查指令路径与时间变化是否符合假设。"],"acceptance":["助记符解释来自匹配版本的 NVIDIA 文档/工具资料。","动态计数器和静态指令的边界区别明确。","性能归因由计时和动态证据共同支持。"],"limitations":"工具和指标对架构的覆盖不同；反汇编版本不匹配会造成解释错误。"},
+      "exercises":[{"question":"反汇编显示 100 条 MMA 指令，能否直接算出 kernel FLOPs？","answer":"不能，需知道每条指令的形状、操作数格式、执行次数和有效 lane/tile，以及边界掩码；按目标 PTX/SASS 版本核实语义。"},{"question":"kernel 静态 SASS 变短但运行更慢，如何排查？","answer":"检查依赖链、spill、访存、分支和管线选择，采集动态 profiler 指标并确认工作与计时边界一致。"}]
+    },
+    {
+      "id":"4.5","title":"Tile 级 IR：TileIR / TileLang / CuTe 抽象了什么","purpose":"理解 tile、布局和映射抽象在生产高效 kernel 中的价值及其边界。",
+      "sections":[
+        {"heading":"4.5.1 从元素索引到 tile 抽象","paragraphs":["元素级 kernel 显式处理每个线程索引和访存；tile 级表示把数据划分成块，描述块的形状、布局、线程分布与计算。抽象可让编译器或模板库生成 cooperative load、矩阵操作和同步，减少手写地址与 lane 映射错误。","TileIR、TileLang、CuTe 等名字代表不同项目/抽象及版本，不是统一标准。每个实现的类型系统、布局语义、编译流程和硬件支持应查其官方文档与发行版本；同名概念不能据此推断 API 一致。"]},
+        {"heading":"4.5.2 Layout 与线程分布","paragraphs":["布局将逻辑张量坐标映射到 lane、warp、寄存器和存储层级。一个布局可能同时描述数据分块、转置、向量化和并行分布，编译器据此生成搬运与计算。映射合法性受硬件指令、对齐、共享内存和协作规则限制。","抽象布局也可能隐藏昂贵的转换。如果 producer 和 consumer 布局不同，编译器需插入 shuffle、shared-memory 重排或额外 load/store。检查生成代码和资源报告，确认抽象表达的转换成本，而不是只看 DSL 源码简洁度。"]},
+        {"heading":"4.5.3 高层 IR 的调优与可移植性","paragraphs":["tile IR 可通过参数化 tile、stage、warp 数和 pipeline 等方式探索实现空间，减少重复模板代码。自动调优仍受搜索空间、编译时间、约束和目标 shape 分布影响；调优结果需记录环境、候选集和缓存策略，避免只保留一个偶然胜出配置。","更换架构或编译器时，高层定义可能保持不变，但底层合法指令、资源和映射会变化。可移植性指能表达或编译到多个目标，不等于性能自动可移植；必须在每个平台重新运行正确性、数值和性能测试。"]}],
+      "equations":[{"label":"tile 参数化工作量","mathml":"<mrow><msub><mi>F</mi><mi>tile</mi></msub><mo>≈</mo><mn>2</mn><msub><mi>M</mi><mi>t</mi></msub><msub><mi>N</mi><mi>t</mi></msub><msub><mi>K</mi><mi>t</mi></msub></mrow>","explanation":"稠密矩阵乘一个 K_t stage 的工作量；不含格式转换和 epilogue。"}],
+      "workedExamples":[{"title":"比较两个 tile 的计算量","given":"M_t=N_t=64，分别取 K_t=32 与 K_t=64，按稠密 GEMM 计。","steps":["K_t=32：F=2×64×64×32=262,144 FLOPs。","K_t=64：F=2×64×64×64=524,288 FLOPs。","第二 tile 的 stage 工作量翻倍，但缓存占用、搬运、同步与资源也可能变化。"],"conclusion":"tile 工作量计算不等于性能排序，需结合数据流和资源评估。"}],
+      "table":{"caption":"Tile IR 的审查问题","headers":["抽象元素","关注点","验证"],"rows":[["tile shape","复用、边界浪费和资源","shape 扫描与资源报告"],["layout","lane/warp 到元素映射","编译器布局文档与生成码"],["pipeline","阶段、屏障和缓冲生命周期","正确性测试与时间线"],["转换","隐藏的重排或临时流量","IR/汇编与 profiler"]]},
+      "figure":{"src":"assets/chapters/c04-overview.svg","alt":"逻辑张量映射到 tile、线程布局、共享内存和最终指令的抽象流程。","caption":"Tile IR 仅作概念，具体布局与语义由各项目版本定义。"},
+      "lab":{"title":"实验 4.5：比较 tile DSL 与显式映射","goal":"对相同数学工作比较一种 tile 级实现和显式 CUDA 实现的映射、资源与结果。","setup":["选择官方支持的 TileLang/CuTe 或相关项目版本，记录 commit/release 与 CUDA 版本。","使用已验证正确的简单矩阵/归约输入和参考实现。"],"steps":["用同一 shape、dtype 和误差门实现 tile 与显式 CUDA 版本。","列出 tile 形状、布局、warp 分布和尾部策略。","检查编译产物、寄存器/共享内存与可能的布局转换。","在代表 shape 上采集正确性和独立计时样本。","对照 profiler 解释差异，保存调优参数和完整构建环境。"],"acceptance":["两版本输出满足同一数值标准，工作量完全一致。","能指出 tile 抽象生成的关键映射/转换证据。","不将较简洁源码或跨平台编译等同于性能优势。"],"limitations":"相关项目 API 和支持架构变化快；仅在记录的项目版本和目标设备上成立。"},
+      "exercises":[{"question":"tile DSL 源码没有显式 shared-memory copy，是否能断定机器代码没有数据重排？","answer":"不能。编译器可能插入 shared-memory、shuffle 或其它布局转换；检查 IR、生成代码和 profiler。"},{"question":"一个 tile 配置在设备 A 最优，是否可直接部署到设备 B？","answer":"不保证。资源、指令能力和调度不同，需对 B 重新编译、验证并调优。"}]
+    },
+    {
+      "id":"4.6","title":"国产编译器：BRCC / TopsCC / MagicMind / CANN","purpose":"以精确发行版和官方支持矩阵比较不同厂商编译栈，识别迁移与性能验证工作。",
+      "sections":[
+        {"heading":"4.6.1 工具链层次与产品边界","paragraphs":["BRCC、TopsCC、MagicMind、CANN 等名称涉及不同厂商的编译器、推理或软件栈组件；其功能边界、硬件支持和版本关系并不相同。比较时拆分前端语言、IR、目标码、运行时、算子库、模型编译和部署工具，逐项引用官方发布文档。","工具名相似不说明可以直接接收相同 PTX、CUDA 源码或二进制。针对 CUDA 代码的迁移还要检查内联汇编、第三方库、数据类型、内存模型和同步语义。厂商兼容层的支持范围及限制须以目标 vendor/version 说明为准。"]},
+        {"heading":"4.6.2 编译与部署验证矩阵","paragraphs":["跨栈构建应分别验证源码解析、算子覆盖、编译成功、设备加载、数值正确和生产部署。模型编译器可能对静态 shape、图算子和量化流程有额外约束；运行时 kernel 编译器则关注设备目标、内存和 launch。把两个编译阶段混称会使故障定位失焦。","版本矩阵列出设备、驱动、编译器、框架插件、算子库与模型工具，并注明官方支持范围。只在一套环境通过不证明其它设备/版本兼容；升级需重新验证产物格式、数值精度、动态 shape 和回退行为。"]},
+        {"heading":"4.6.3 专有性能声明的证据要求","paragraphs":["比较不同厂商时，统一模型/算子、batch/shape、输入输出精度、质量门、预热、并发和端到端边界。设备与软件堆栈应完整记录，包含模型转换、量化校准、workspace 和数据搬运成本。","没有公开、可复现的同口径证据时，不给出品牌间绝对快慢或 SKU 性能断言。使用官方 benchmark 的数字要引用其特定版本、配置和测量方法，并明确这些结论不自动适用于其它 shape 或软件版本。"]}],
+      "equations":[{"label":"完整编译/部署路径","mathml":"<mrow><mi>source</mi><mo>→</mo><mi>compiler</mi><mo>→</mo><mi>runtime artifact</mi><mo>→</mo><mi>target device</mi></mrow>","explanation":"每段需在精确厂商版本和设备上验证；失败可能发生于不同层。"}],
+      "workedExamples":[{"title":"版本矩阵组合数","given":"需要对 2 个设备 SKU、2 个编译器版本、3 个运行时版本检查支持组合，假设全部组合均需测试。","steps":["候选组合数=2×2×3=12。","每个组合至少分开记录编译、运行和正确性结果。","不受官方支持的组合标为不支持，而不是静默省略。"],"conclusion":"矩阵能暴露覆盖范围，不表示厂商承诺全部组合可用。"}],
+      "table":{"caption":"异构编译栈比较的证据","headers":["比较项","要提供","避免的断言"],"rows":[["编译器","精确名称/版本/目标设备","名称相似即同功能"],["输入/IR","支持语言、图和算子约束","直接兼容 PTX/CUDA"],["数值","格式、量化和误差验证","精度标签天然等价"],["性能","同工作量实测与配置","无版本的 SKU 快慢排名"]]},
+      "figure":{"src":"assets/chapters/c04-overview.svg","alt":"异构编译工具链从源模型/源码经厂商编译器、运行时产物到目标设备的版本检查路径。","caption":"各厂商工具链并非同构；方框表示需要逐版本核验的层次。"},
+      "lab":{"title":"实验 4.6：整理专有编译器的可审计支持表","goal":"用官方资料和目标设备测试建立一项算子/模型迁移的版本兼容记录。","setup":["选定可访问的厂商设备和官方 SDK/编译器发行版。","获取发行说明、兼容矩阵、API 文档和编译命令帮助。"],"steps":["记录 BRCC/TopsCC/MagicMind/CANN 中实际使用组件的完整版本，不将名称泛化。","查明输入语言/IR、设备目标、shape/精度和算子支持约束。","编译一个最小代表程序并保存日志、产物类型及目标信息。","在对应设备运行正确性与误差测试，记录不支持项和回退。","如测性能，固定输入、质量、并发、预热和计时边界并保存样本。"],"acceptance":["所有能力声明有精确官方版本来源或明确标注实测。","不声称与 CUDA/PTX 的兼容或相对性能，除非证据直接支持。","矩阵覆盖设备、驱动、编译器与运行时的组合。"],"limitations":"专有文档的公开程度、API 和设备支持随厂商版本变化；结论限于被验证配置。"},
+      "exercises":[{"question":"某编译器成功导入模型，能否说明部署设备上的 kernel 与数值正确？","answer":"不能。还需完成编译、目标设备加载、算子覆盖、数值/质量及部署运行测试。"},{"question":"为何 proprietary stack 的性能对比必须写 exact vendor/version？","answer":"工具链、驱动、算子库与设备支持会变化；同名组件不保证相同 API、算法或性能。精确版本让结论可复核。"}]
+    }
+  ],
+  "chapterProject":{"title":"综合项目：从源码追踪到目标机器码","deliverables":["提供源码、完整构建命令、nvcc/driver/GPU 目标信息。","提交 PTX 与 SASS 关键片段及指令分类说明。","附 ptxas 资源报告、occupancy 推导和 profiler 验证。","演示一个目标映像兼容性检查和部署测试。","若使用 tile IR 或专有工具链，说明精确项目/厂商版本、官方语义依据、支持矩阵和数值/性能测试。"],"rubric":[["产物与版本","25%","源码、目标、工具和编译产物对应准确。"],["资源归因","25%","资源报告、occupancy 和 spill 推导有边界。"],["动态证据","25%","反汇编与 profiler/计时结合而不混淆。"],["可复现性","25%","构建与部署步骤、兼容矩阵和限制完整。"]]},
+  "references":[{"title":"NVIDIA CUDA C++ Programming Guide","url":"https://docs.nvidia.com/cuda/cuda-programming-guide/","use":"设备代码编译、执行和架构支持背景；对应 CUDA 版本为准。"},{"title":"NVIDIA CUDA Compiler Driver NVCC Documentation","url":"https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/","use":"-arch/-code、编译选项、fatbinary 和工具链行为。"},{"title":"NVIDIA PTX ISA","url":"https://docs.nvidia.com/cuda/parallel-thread-execution/","use":"PTX 虚拟 ISA 与按版本定义的指令语义。"},{"title":"NVIDIA CUDA Binary Utilities","url":"https://docs.nvidia.com/cuda/cuda-binary-utilities/","use":"cuobjdump、nvdisasm 等二进制检查工具用法。"},{"title":"NVIDIA Nsight Compute Profiling Guide","url":"https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html","use":"kernel 资源、执行指标和 profiler 解释边界。"},{"title":"NVIDIA CUTLASS Documentation","url":"https://docs.nvidia.com/cutlass/latest/","use":"tile、layout 与 GEMM 模板抽象；须核对安装版本。"},{"title":"昇腾官方文档中心","url":"https://www.hiascend.com/document","use":"CANN 和相关编译/部署工具的官方入口；以对应版本文档为准。"},{"title":"寒武纪官方入口","url":"https://www.cambricon.com/","use":"MagicMind、NeuWare 等产品资料的官方入口；以目标版本支持矩阵为准。"},{"title":"壁仞科技官方入口","url":"https://www.birentech.com/","use":"BRCC/BIRENSUPA 平台公开资料入口；能力以 exact-version 发行文档为准。"}],
+  "editorialNote":"编译器选项、PTX/SASS 语义、支持架构和 profiler 指标均随工具链版本变化。国产专有栈及模型编译器比较以精确厂商发行版的官方文档、支持矩阵和目标设备验证为依据，不推断通用兼容性或未测性能。"
+}

@@ -1,0 +1,467 @@
+{
+  "schemaVersion": 1,
+  "chapterId": "c10",
+  "title": "归一化、位置编码与激活",
+  "subtitle": "围绕常见 Transformer 算子建立数学契约，判断哪些逐元素与 epilogue 操作适合融合、如何验证误差与实际收益。",
+  "estimatedStudyHours": 6,
+  "readingGuide": "先分别理解 LayerNorm/RMSNorm、RoPE 与门控激活的定义，再按真实数据布局组合成融合路径。最后用读写、启动、寄存器与关键路径证据判断融合边界。各模型对 epsilon、位置索引、旋转配对、scale 与激活的细节可能不同；本文给出的算式是明确标注的常见形式，不替代具体模型配置和官方实现。",
+  "outcomes": [
+    "推导 LayerNorm 与 RMSNorm，说明统计量、epsilon、affine 参数及融合风险。",
+    "实现 RoPE 的二维旋转并识别位置索引、频率、缩放变体和 cache 语义。",
+    "比较 SwiGLU 与 GeGLU，计算逐元素门控并验证激活数值和布局。",
+    "分析残差、转置与量化 epilogue 的融合数据流和量化契约。",
+    "通过端到端时间、物理流量和资源证据判断融合何时可能变慢。"
+  ],
+  "prerequisites": [
+    "理解向量归约、标准差、三角函数、矩阵乘、广播和低精度舍入。",
+    "熟悉 Transformer hidden dimension、attention head 和 MLP 的基本数据流。",
+    "实验需要目标框架/设备与参考算子；没有 GPU 时可完成公式和数值推导，但不得报告设备性能。"
+  ],
+  "roadmap": [
+    ["1 · 归一化", "明确归约轴和数值约定，分清 LayerNorm 与 RMSNorm。"],
+    ["2 · 位置", "推导 RoPE 的二维旋转与位置/频率依赖。"],
+    ["3 · 激活", "核对 SwiGLU/GeGLU 的投影、非线性和逐元素门控。"],
+    ["4 · Epilogue", "观察残差、布局转换与量化写回的组合。"],
+    ["5 · 边界", "以关键路径、资源和数据搬运证据判断融合的代价。"]
+  ],
+  "notation": [
+    ["D", "归一化特征维长度；归约轴与输入 layout 需明确。"],
+    ["ε", "稳定化常数；位置与来源按算子/API 语义确定。"],
+    ["θ", "RoPE 在某位置和某特征对上的旋转角；频率定义依模型配置。"],
+    ["σ", "logistic sigmoid；SiLU(x)=xσ(x)。"],
+    ["⊙", "逐元素乘法；两路输入必须满足形状/广播契约。"],
+    ["b", "每元素字节数；bytes 与 FLOPs 必须对应相同计算边界。"]
+  ],
+  "sections": [
+    {
+      "id": "10.1",
+      "title": "LayerNorm / RMSNorm 的融合写法",
+      "purpose": "理解统计量与逐元素 affine 之间的依赖，分析行级融合的数值和资源边界。",
+      "sections": [
+        {
+          "heading": "10.1.1 公式不同，归约也不同",
+          "paragraphs": [
+            "LayerNorm 对指定特征轴计算均值与方差，然后按标准差归一化；常见形式还应用逐特征 gamma 和 beta。RMSNorm 不减均值，而按均方根缩放，常见形式只有可学习 gamma。两者公式、可学习参数与输出分布不同，不能以名字相近为由共用未经区分的实现。",
+            "归一化 kernel 可在一行内收集统计量，再对输入逐元素变换并写出结果。epsilon 放置、方差分母约定、累加 dtype 和输入的非连续 stride 均影响语义。实际 API 可能采用特定高精度统计路径；应从 PyTorch/模型参考确认，而不是把教学公式误作每个 backend 的逐位实现。"
+          ],
+          "equations": [
+            {
+              "label": "LayerNorm 与 RMSNorm",
+              "mathml": "<mrow><mi>LN</mi><mo>(</mo><mi>x</mi><mo>)</mo><mo>=</mo><mi>γ</mi><mo>⊙</mo><mfrac><mrow><mi>x</mi><mo>−</mo><mi>μ</mi></mrow><msqrt><mrow><msup><mi>σ</mi><mn>2</mn></msup><mo>+</mo><mi>ε</mi></mrow></msqrt></mfrac><mo>+</mo><mi>β</mi><mo>;</mo><mspace width=\"0.5em\"/><mi>RMS</mi><mo>(</mo><mi>x</mi><mo>)</mo><mo>=</mo><mi>γ</mi><mo>⊙</mo><mfrac><mi>x</mi><msqrt><mrow><mi>mean</mi><mo>(</mo><msup><mi>x</mi><mn>2</mn></msup><mo>)</mo><mo>+</mo><mi>ε</mi></mrow></msqrt></mfrac></mrow>",
+              "explanation": "LayerNorm 公式使用总体方差的记号；实际 reference 是否使用同一方差约定和 epsilon 位置需核验。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c10-overview.svg",
+            "alt": "LayerNorm 分支先计算均值与方差，RMSNorm 分支计算均方根；两者之后进行缩放并写回。",
+            "caption": "常见公式流程示意；具体累加精度和参数行为由目标 API 定义。"
+          },
+          "workedExamples": [
+            {
+              "title": "四元素 LayerNorm 数值检查",
+              "given": "x=[1,2,3,4]，总体方差，epsilon=0.01，gamma 全为 1，beta 全为 0。",
+              "steps": [
+                "μ=(1+2+3+4)/4=2.5。",
+                "方差=((−1.5)²+(−0.5)²+0.5²+1.5²)/4=1.25。",
+                "sqrt(1.25+0.01)=sqrt(1.26)≈1.1225，输出约 [−1.3363,−0.4454,0.4454,1.3363]。"
+              ],
+              "conclusion": "若改用 RMSNorm，统计量为 mean(x²)=7.5，输出将不同；两条路径必须分别测试。"
+            }
+          ]
+        },
+        {
+          "heading": "10.1.2 融合统计和 affine 的资源权衡",
+          "paragraphs": [
+            "融合可避免先写出归一化中间张量再由另一个 kernel 读取，对每行复用输入的统计量也较直接。宽特征行可能需要跨线程归约和更大存活状态，导致寄存器/共享资源压力或占用下降；多个短行打包则可能提升工作数量但增加索引复杂度。最佳映射取决于行宽、batch 和目标硬件。",
+            "诊断数值问题时记录 mean、variance/RMS、中间倒数标准差和最终 affine 输出。近常量输入、输入有大偏移但小方差、epsilon 位置以及低精度 gamma/beta 都是高价值测试。若用 E[x²]−E[x]² 计算方差，消减可能影响稳定性；任何改写都需和 reference 及模型容差对照。"
+          ],
+          "equations": [
+            {
+              "label": "总体方差",
+              "mathml": "<mrow><mi>μ</mi><mo>=</mo><mfrac><mn>1</mn><mi>D</mi></mfrac><munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>D</mi></munderover><msub><mi>x</mi><mi>i</mi></msub><mo>;</mo><mspace width=\"0.4em\"/><msup><mi>σ</mi><mn>2</mn></msup><mo>=</mo><mfrac><mn>1</mn><mi>D</mi></mfrac><munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>D</mi></munderover><msup><mrow><mo>(</mo><msub><mi>x</mi><mi>i</mi></msub><mo>−</mo><mi>μ</mi><mo>)</mo></mrow><mn>2</mn></msup></mrow>",
+              "explanation": "D 表示归一化维长度，采用总体方差分母 D。"
+            }
+          ],
+          "table": {
+            "caption": "Norm 融合常见误差",
+            "headers": ["错误", "结果症状", "诊断"],
+            "rows": [
+              ["误用公式", "RMSNorm 与 LayerNorm 输出明显不同", "逐项核对均值、方差和参数"],
+              ["epsilon 放错位置", "小方差行误差增大", "比较 sqrt(var+ε) 与 sqrt(var)+ε"],
+              ["归约轴或 stride 错", "特定 layout 才出错", "检查输入、参数 stride 与 normalized_shape"],
+              ["累加精度不足", "大偏移/近常量行失真", "检查中间统计量与误差传播"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 10A：对照两种 Norm 的行级实现",
+        "goal": "验证公式、归约轴、参数广播和融合输出在代表数值与布局条件下的正确性。",
+        "setup": ["记录 PyTorch/模型版本、epsilon、normalized_shape、dtype 和参考 API。", "准备随机、常量、偏移、极端值及非连续输入。"],
+        "steps": [
+          "实现独立 LayerNorm 参考，明确总体方差和 epsilon 位置。",
+          "实现 RMSNorm 参考，使用均方而不减均值。",
+          "针对中间统计量和最终结果分别与目标框架对比。",
+          "加入 gamma/beta 广播、不同 row 数与尾部 shape 测试。",
+          "正确性通过后才比较单 kernel 与分步路径，并记录资源与计时边界。"
+        ],
+        "acceptance": ["两种公式分别与目标接口语义一致。", "中间统计量、非连续 layout 与边界输出均验证。", "误差容限事先定义并有模型/应用依据。"],
+        "limitations": "浮点归约顺序随实现变化，逐位一致通常不是合理验收目标；CPU 公式测试不证明 GPU 资源和同步正确。"
+      },
+      "exercises": [
+        {"question": "x=[3,4]、RMSNorm epsilon=0、gamma=1，结果是多少？", "answer": "mean(x²)=12.5，RMS=sqrt(12.5)≈3.5355，输出约 [0.8485,1.1314]。"},
+        {"question": "若 LayerNorm 输入每个元素都为 5，epsilon=0.01 且 beta=0，输出如何？", "answer": "均值为 5、总体方差为 0，归一化差值全为 0，因此输出全为 0（gamma 任意有限值时仍为 0）。"}
+      ]
+    },
+    {
+      "id": "10.2",
+      "title": "RoPE 与长上下文变体",
+      "purpose": "推导 RoPE 的二维旋转和位置依赖，识别频率、维度配对与长上下文缩放的模型特异性。",
+      "sections": [
+        {
+          "heading": "10.2.1 位置编码作为成对旋转",
+          "paragraphs": [
+            "RoPE 将 query/key 的特征维按约定配成二维对，对第 m 个位置和频率 θ 施加旋转。旋转矩阵保持二维向量的欧氏范数，并让 query-key 内积具有相对位置相关结构。实现可使用 interleaved 或 split-half 配对，但输入 layout 和模型权重训练约定必须匹配。",
+            "推理中常需为新位置生成或读取 sin/cos，或在 cache/update 流程中旋转 query 与 key。位置起点、offset、head dimension、频率基数和是否对 key cache 预旋转都可能由模型/runtime 决定。误用相同 θ 公式但不同维度配对，仍可能让数值结果看起来平滑却与模型不兼容。"
+          ],
+          "equations": [
+            {
+              "label": "二维 RoPE 旋转",
+              "mathml": "<mrow><mo>(</mo><msub><mi>x</mi><mn>0</mn></msub><mo>′</mo><mo>,</mo><msub><mi>x</mi><mn>1</mn></msub><mo>′</mo><mo>)</mo><mo>=</mo><mo>(</mo><msub><mi>x</mi><mn>0</mn></msub><mi>cos</mi><mi>θ</mi><mo>−</mo><msub><mi>x</mi><mn>1</mn></msub><mi>sin</mi><mi>θ</mi><mo>,</mo><msub><mi>x</mi><mn>0</mn></msub><mi>sin</mi><mi>θ</mi><mo>+</mo><msub><mi>x</mi><mn>1</mn></msub><mi>cos</mi><mi>θ</mi><mo>)</mo></mrow>",
+              "explanation": "θ 由位置和所选特征对的频率决定；具体频率/缩放方案不是此二维恒等式规定的。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c10-overview.svg",
+            "alt": "特征向量的两个分量在二维平面按位置相关角度旋转，并输出到对应配对通道。",
+            "caption": "RoPE 二维旋转几何示意；不规定模型的频率表或长上下文变体。"
+          },
+          "workedExamples": [
+            {
+              "title": "单位向量旋转 60 度",
+              "given": "x=(1,0)，θ=π/3；使用 cos(π/3)=1/2、sin(π/3)=√3/2。",
+              "steps": [
+                "x₀′=1·1/2−0·√3/2=0.5。",
+                "x₁′=1·√3/2+0·1/2≈0.8660。",
+                "旋转后平方范数为 0.5²+0.8660²≈1，和输入范数保持一致。"
+              ],
+              "conclusion": "手算验证旋转矩阵符号和范数性质；真实 θ 的生成仍须遵循模型配置。"
+            }
+          ]
+        },
+        {
+          "heading": "10.2.2 长上下文扩展与位置边界",
+          "paragraphs": [
+            "长上下文 RoPE 变体可能调整频率、位置缩放或分段规则，以适应超过训练上下文的推理。变体名称不是一个统一公式；必须查模型配置、论文或官方代码，并同步验证 query/key 的位置 index 与 cache offset。不同变体混用可能产生严重模型质量回退。",
+            "RoPE kernel 的成本还包括 sin/cos 生成或查表、类型转换、内存布局与旋转写回。预计算可能减少重复计算，但增加缓存和带宽；融合到投影或 attention 前后可能省下写回，也会提高存活值和寄存器压力。分离数值正确性与性能诊断，覆盖位置 0、边界位置和大位置数。"
+          ],
+          "equations": [
+            {
+              "label": "正交旋转的范数不变性",
+              "mathml": "<mrow><msubsup><mi>x</mi><mn>0</mn><mn>2</mn></msubsup><mo>′</mo><mo>+</mo><msubsup><mi>x</mi><mn>1</mn><mn>2</mn></msubsup><mo>′</mo><mo>=</mo><msubsup><mi>x</mi><mn>0</mn><mn>2</mn></msubsup><mo>+</mo><msubsup><mi>x</mi><mn>1</mn><mn>2</mn></msubsup></mrow>",
+              "explanation": "等式假设精确实数旋转；有限精度计算允许小的舍入误差。"
+            }
+          ],
+          "table": {
+            "caption": "RoPE 排查清单",
+            "headers": ["维度", "应核对", "潜在错误"],
+            "rows": [
+              ["特征配对", "interleaved/split-half 与模型训练约定", "通道错配或旋转符号反向"],
+              ["位置", "起始 index、cache offset、序列局部坐标", "decode 位置重复或跳跃"],
+              ["频率", "基数、维度索引和 variant 配置", "长位置模型质量偏移"],
+              ["存储路径", "K cache 是否已旋转、何时更新", "重复旋转或混合表示"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 10B：验证 RoPE 配对和位置偏移",
+        "goal": "将低维 RoPE 手算、参考张量实现和目标 kernel 逐层对照。",
+        "setup": ["从实际模型/config 读取 RoPE 维度配对、base、位置和缩放参数。", "准备 framework reference 和小尺寸 FP64 旋转检查。"],
+        "steps": [
+          "用单个二维向量分别验证旋转方向、范数和位置零的输出。",
+          "实现与目标 layout 相同的 interleaved 或 split-half 参考。",
+          "比较多 head、不同 position offset 和 cache 更新前后的结果。",
+          "覆盖大位置索引、部分旋转维度及非连续输入（若接口允许）。",
+          "正确性通过后测量 standalone 与候选融合路径的读写和端到端时间。"
+        ],
+        "acceptance": ["模型频率/缩放配置有来源，配对和 offset 与参考一致。", "数值测试包含位置边界与 cache 更新语义。", "融合性能结论绑定实际 layout、release 和计时范围。"],
+        "limitations": "长上下文变体配置随模型而异；通用二维公式只能验证旋转操作，不能证明选择了正确的模型频率策略。"
+      },
+      "exercises": [
+        {"question": "向量 (0,1) 按 θ=π/2 旋转后是什么？", "answer": "x₀′=0·0−1·1=−1，x₁′=0·1+1·0=0，因此约为 (−1,0)。"},
+        {"question": "decode cache 已存放旋转后的 K，再次对同一 K 应用 RoPE 会怎样？", "answer": "会发生重复旋转，通常不符合模型定义。必须根据 cache 存储的是旋转前还是旋转后表示确定更新路径。"}
+      ]
+    },
+    {
+      "id": "10.3",
+      "title": "SwiGLU / GeGLU 融合",
+      "purpose": "比较门控激活的非线性与两路投影布局，理解 activation 与逐元素乘适合融合的范围。",
+      "sections": [
+        {
+          "heading": "10.3.1 两种门控公式与数值行为",
+          "paragraphs": [
+            "SwiGLU 将一条投影送入 SiLU，再与另一条投影逐元素相乘；GeGLU 则使用 GELU 门控。两者均依赖两路同形状张量，但非线性不同，不能只替换函数名后假定模型等价。投影矩阵是否合并、通道如何切分以及 bias/激活配置都应从模型实现读取。",
+            "融合逐元素激活与门控乘可减少中间物化和 launch，但需要同时读取两路输入并持有中间值。若投影输出为交错拼接 layout，kernel 应正确切分通道；若输出为独立连续 buffer，则地址模式不同。精度验证包括 sigmoid/erf 近似误差和输入大值下的输出变化。"
+          ],
+          "equations": [
+            {
+              "label": "SwiGLU 与 GeGLU",
+              "mathml": "<mrow><mi>SwiGLU</mi><mo>(</mo><mi>a</mi><mo>,</mo><mi>b</mi><mo>)</mo><mo>=</mo><mi>a</mi><mi>σ</mi><mo>(</mo><mi>a</mi><mo>)</mo><mo>⊙</mo><mi>b</mi><mo>;</mo><mspace width=\"0.4em\"/><mi>GeGLU</mi><mo>(</mo><mi>a</mi><mo>,</mo><mi>b</mi><mo>)</mo><mo>=</mo><mi>GELU</mi><mo>(</mo><mi>a</mi><mo>)</mo><mo>⊙</mo><mi>b</mi></mrow>",
+              "explanation": "SwiGLU 中 SiLU(a)=a·σ(a)；GELU 的近似形式需按目标实现/模型定义确定。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c10-overview.svg",
+            "alt": "a 和 b 两路投影进入 SiLU 或 GELU 门控，随后逐元素相乘得到 MLP 输出。",
+            "caption": "两种门控的数据流；不指定投影权重打包方式或目标激活近似。"
+          },
+          "workedExamples": [
+            {
+              "title": "SwiGLU 标量输出",
+              "given": "a=2、b=1，σ(2)=1/(1+e⁻²)≈0.8808。",
+              "steps": [
+                "SiLU(2)=2·0.8808≈1.7616。",
+                "门控输出=SiLU(2)·1≈1.7616。",
+                "若 b=0，输出为 0，无论 a 的有限值为何。"
+              ],
+              "conclusion": "该手算值用于检查公式和通道配对，不是模型精度或 kernel 性能结果。"
+            }
+          ]
+        },
+        {
+          "heading": "10.3.2 投影 epilogue 与中间张量边界",
+          "paragraphs": [
+            "将 SwiGLU/GeGLU 直接并入 GEMM epilogue，可能省去投影输出写回后再读入激活 kernel 的流量。实际可行性取决于两路投影是否由同一 GEMM/布局生成、输出 tile 是否能容纳所需数据，以及实现库是否开放相应 epilogue。若两路来自独立计算或需跨 tile 配对，融合可能引入重排与同步。",
+            "先隔离测试门控 kernel，再评估与 GEMM 的联合实现；把输出正确性、权重布局、bias 和精度路径同时纳入。训练 backward 需要保存或重算中间值，forward-only 的显存结论不能直接覆盖训练。用时间线确认 kernel 数、分配跟踪确认临时张量，再对代表 hidden size 测量寄存器和延迟。"
+          ],
+          "equations": [
+            {
+              "label": "两路门控的逻辑元素读写",
+              "mathml": "<mrow><msub><mi>D</mi><mi>logical</mi></msub><mo>=</mo><mi>N</mi><mo>·</mo><mo>(</mo><mi>b</mi><mo>+</mo><mi>b</mi><mo>+</mo><mi>b</mi><mo>)</mo><mo>=</mo><mn>3</mn><mi>N</mi><mi>b</mi></mrow>",
+              "explanation": "简化为读取 a、读取 b、写结果各一次；未计投影、激活中间值、缓存及临时转换。"
+            }
+          ],
+          "table": {
+            "caption": "门控融合正确性检查",
+            "headers": ["检查项", "正确约定", "失败风险"],
+            "rows": [
+              ["激活函数", "模型定义的 SiLU/GELU 与精度", "用错函数或近似造成偏差"],
+              ["双路布局", "a/b 通道索引匹配", "交错/分离切片错位"],
+              ["投影边界", "bias、切分、残差顺序确定", "epilogue 重排改变数学顺序"],
+              ["训练行为", "反向需要的中间值策略明确", "推理融合不适用于 backward"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 10C：实现独立门控与融合输出",
+        "goal": "比较 SwiGLU 和 GeGLU 的逐元素语义，并核对一个目标模型的投影布局。",
+        "setup": ["从模型源码/配置确认门控类型、激活定义、维度及权重切分。", "准备 PyTorch reference、低精度输入和误差测量。"],
+        "steps": [
+          "用小标量和向量手算 SwiGLU/GeGLU，验证函数调用顺序。",
+          "对参考模型输出检查两路投影 shape、stride 和切分位置。",
+          "实现逐元素融合 kernel，覆盖尾块、零值、正负极端输入。",
+          "比较各激活 dtype 与参考误差，检查随机与边界位置。",
+          "分别报告 standalone gate、GEMM epilogue 和端到端模型路径（若可用）。"
+        ],
+        "acceptance": ["门控公式与具体模型配置一致，a/b 对齐正确。", "输出误差和边界测试满足预定容差。", "性能报告将激活、投影和完整路径分开标明。"],
+        "limitations": "融合 GEMM epilogue 的支持依赖库/API/backend；逐元素原型通过不证明完整投影路径可安全合并。"
+      },
+      "exercises": [
+        {"question": "a=0、b=7 时 SwiGLU 输出是多少？", "answer": "SiLU(0)=0·σ(0)=0，因此输出为 0。"},
+        {"question": "采用精确 GELU，a=1、b=2，已知 GELU(1)≈0.8413，GeGLU 输出约多少？", "answer": "0.8413·2≈1.6826。若实现使用 GELU 近似，具体值会有微小差异，需与目标参考比较。"}
+      ]
+    },
+    {
+      "id": "10.4",
+      "title": "epilogue 一体化：残差 / 转置 / 量化",
+      "purpose": "分析矩阵算子输出端的逐元素加法、布局转换和量化写回，明确数据依赖和数值边界。",
+      "sections": [
+        {
+          "heading": "10.4.1 Residual 与布局转换的输出路径",
+          "paragraphs": [
+            "Epilogue 是主计算完成后的输出变换区域，可包含 bias、残差加法、激活、输出 cast 或布局变换。将这些操作与 GEMM/attention 写回融合，可能避免额外 kernel 与中间张量；但各操作顺序影响结果，例如先加 bias 再量化与先量化再加 bias 并不等价。",
+            "转置通常可以通过改变写入地址或 view stride 表达，不一定需要物理复制；若下游要求连续布局，真正的重排可能不可避免。融合转置时要统一输出形状、stride、对齐和后续消费者约定。检查是否写出不合并的存储、是否增加 gather/地址计算，并确认性能测量包含相同的下游布局需求。"
+          ],
+          "equations": [
+            {
+              "label": "残差 epilogue",
+              "mathml": "<mrow><mi>Y</mi><mo>=</mo><mi>F</mi><mo>(</mo><mi>X</mi><mo>)</mo><mo>+</mo><mi>R</mi></mrow>",
+              "explanation": "F 可代表主算子输出；实际 bias、激活、cast、残差顺序由模型图定义。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c10-overview.svg",
+            "alt": "主 GEMM 输出进入可选 bias、残差、激活、布局写回或量化步骤，显示可融合的数据流边界。",
+            "caption": "Epilogue 操作的组合示意；各操作顺序不能任意交换。"
+          },
+          "workedExamples": [
+            {
+              "title": "残差加法的 FP32 逻辑流量",
+              "given": "N=1024·1024 个元素，读 F(X)、读 R、写 Y，均 FP32；忽略缓存和其他操作。",
+              "steps": [
+                "元素数为 1,048,576。",
+                "每元素逻辑读写为 4+4+4=12 bytes。",
+                "逻辑流量为 1,048,576·12=12,582,912 bytes=12 MiB。"
+              ],
+              "conclusion": "若 F(X) 原本会先物化再读，融合可能避免额外往返；本账本不代表 HBM 计数器或端到端实际流量。"
+            }
+          ]
+        },
+        {
+          "heading": "10.4.2 量化写回必须保留 scale 契约",
+          "paragraphs": [
+            "量化 epilogue 通常把浮点累加结果按 scale、zero point（若格式使用）和舍入规则映射到低精度表示。per-tensor、per-channel 或 block scale 会改变每个输出所需的尺度数据；饱和范围、NaN/Inf 处理和量化粒度均须以具体格式与库 API 为准。不能用“转成 FP8/INT8”概括全部数值语义。",
+            "融合可避免先存高精度输出再单独量化，但 scale 若依赖整行/整块最大值，必须先完成统计再写回，可能带来额外归约或两遍访问。若 scale 来自已知参数，路径则不同。测试量化误差、饱和率和下游任务质量，并检查输出格式、scale layout 与消费者约定。"
+          ],
+          "equations": [
+            {
+              "label": "带 scale 的简化量化关系",
+              "mathml": "<mrow><mi>q</mi><mo>=</mo><mi>clip</mi><mo>(</mo><mi>round</mi><mo>(</mo><mfrac><mi>x</mi><mi>s</mi></mfrac><mo>)</mo><mo>)</mo><mo>;</mo><mspace width=\"0.4em\"/><mi>x</mi><mo>≈</mo><mi>s</mi><mi>q</mi></mrow>",
+              "explanation": "该式省略 zero point，并假设采用对称 scale 量化；具体量化格式的 scale、舍入与裁剪规则须查定义。"
+            }
+          ],
+          "table": {
+            "caption": "Epilogue 融合前核对的数学顺序",
+            "headers": ["操作组合", "必须固定的次序", "测试重点"],
+            "rows": [
+              ["bias + residual", "按模型计算图规定", "广播维度与加法精度"],
+              ["activation + quantize", "激活在何时作用", "阈值附近及饱和"],
+              ["transpose + store", "输出逻辑轴与物理 stride", "下游连续性要求"],
+              ["scale + cast", "scale 粒度与统计范围", "极值、误差与 scale 复用"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 10D：为残差和量化 epilogue 写顺序测试",
+        "goal": "确保融合输出与模型图的操作顺序、布局和量化契约一致。",
+        "setup": ["选择目标库中真实的 epilogue 组合并记录版本。", "准备高精度 reference、scale 规则和下游消费者。"],
+        "steps": [
+          "将模型图的 bias、残差、激活、转置和 cast 顺序逐项写出。",
+          "构造小型矩阵，手工验证每一步输出及最终 layout。",
+          "对量化路径加入零点附近、饱和边界和 scale 极值测试。",
+          "比较融合与分步实现的输出、scale 元数据和下游读取。",
+          "跟踪中间分配、输出连续性及端到端计时，区分逻辑和物理流量。"
+        ],
+        "acceptance": ["计算顺序和输出 layout 与指定模型/API 一致。", "量化误差、饱和和 scale 语义有明确检查。", "性能结论包括下游消费路径，不将 view 与复制混为一谈。"],
+        "limitations": "量化格式与 epilogue API 的细节因库、硬件和版本而异；简化公式不能代替目标格式规范。"
+      },
+      "exercises": [
+        {"question": "x=1.2、对称量化 scale=0.1、假设舍入到最近整数且无饱和，q 与反量化值分别是多少？", "answer": "q=round(1.2/0.1)=12，反量化值 s·q=1.2。该简单数值未展示边界和具体硬件格式规则。"},
+        {"question": "转置张量的 stride 改变但没有新物理分配，是否一定发生了转置数据搬运？", "answer": "不一定；可能只是 view/stride 元数据改变。要看下游是否接受该布局，以及 profiler/分配证据是否显示真实复制。"}
+      ]
+    },
+    {
+      "id": "10.5",
+      "title": "融合的边界：什么时候反而更慢",
+      "purpose": "识别融合减少 launch/读写与增加寄存器、同步、布局和编译成本之间的权衡，形成可证伪诊断。",
+      "sections": [
+        {
+          "heading": "10.5.1 减少物化不保证缩短关键路径",
+          "paragraphs": [
+            "融合可能消除 kernel launch、临时分配和中间读写，也可能延长数据存活时间、增加寄存器和指令数、降低 occupancy，或迫使更多线程同步。若融合跨越原本可并发的独立工作，还可能减少调度自由度。收益取决于原路径是否被关键路径限制、数据是否真的写回目标内存层级以及 tile 的局部资源。",
+            "工作负载规模也会改变结论：小张量的 launch 占比可能较高，大张量则更看重内存复用/计算；不同 hidden size、batch 与 layout 可产生不同排名。先明确上线目标（延迟、吞吐、显存或功耗），分别测量端到端时间、kernel 数、临时显存、寄存器/溢出和设备流量，而非用融合次数当优化目标。"
+          ],
+          "equations": [
+            {
+              "label": "融合时间的简化分解",
+              "mathml": "<mrow><msub><mi>T</mi><mi>fused</mi></msub><mo>=</mo><msub><mi>T</mi><mi>launch</mi></msub><mo>+</mo><msub><mi>T</mi><mi>work</mi></msub><mo>+</mo><msub><mi>T</mi><mi>resource/other</mi></msub></mrow>",
+              "explanation": "该分解用于列出成本项，不保证它们在异步设备上严格相加；时间线用于判断重叠。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c10-overview.svg",
+            "alt": "融合在减少中间写回和 launch 的同时，可能增大寄存器存活范围、降低并行度，显示收益与代价两侧。",
+            "caption": "融合取舍的概念示意；不代表实测的普遍趋势。"
+          },
+          "workedExamples": [
+            {
+              "title": "一个假设的融合变慢算例",
+              "given": "仅作模型演示：两个分离 kernel 各有 2 μs launch 与 1 μs 工作；融合路径有 2 μs launch、5 μs 工作。",
+              "steps": [
+                "分离路径总时间=2·(2+1)=6 μs。",
+                "融合路径时间=2+5=7 μs。",
+                "在这些人为假设下融合慢 1 μs，即相对分离路径增加约 16.7%。"
+              ],
+              "conclusion": "数字是纯假设示例，不是实测；它说明省一次 launch 仍可能被工作/资源成本抵消。"
+            }
+          ]
+        },
+        {
+          "heading": "10.5.2 以诊断假设而不是标签结束实验",
+          "paragraphs": [
+            "若融合后变慢，先排除测量范围改变、编译、分配和并发负载；再看 systems timeline 是否确实减少关键路径 launch，Compute 是否出现寄存器压力、低占用或 stall，内存计数器是否确认中间流量下降。若只是短测噪声覆盖差异，应报告无法区分，而不是强行解释。",
+            "保留可回退的分离实现，并按生产 shape 扫描融合开关、tile 和 dtype。对多个阶段融合采取逐步组合而非一次全并；这样能识别交互效应。若优化目标是显存峰值而非 latency，需单独报告峰值临时分配和服务并发影响，明确任何性能退化是否仍满足产品约束。"
+          ],
+          "equations": [
+            {
+              "label": "融合相对时间变化",
+              "mathml": "<mrow><mi>Δ</mi><mo>%</mo><mo>=</mo><mn>100</mn><mo>×</mo><mfrac><mrow><msub><mi>T</mi><mi>fused</mi></msub><mo>−</mo><msub><mi>T</mi><mi>split</mi></msub></mrow><msub><mi>T</mi><mi>split</mi></msub></mfrac></mrow>",
+              "explanation": "正值表示融合时间较长；应使用相同 shape、计时边界和统计量。"
+            }
+          ],
+          "table": {
+            "caption": "融合后变慢的诊断表",
+            "headers": ["现象", "可检验原因", "下一步"],
+            "rows": [
+              ["临时流量下降、kernel 时间上升", "寄存器/指令压力增加", "查看资源与计算 stall"],
+              ["设备时间改善、端到端不变", "瓶颈不在该 kernel 或被隐藏", "查看服务关键路径"],
+              ["只对某些 hidden size 退化", "tile/occupancy 随 shape 变化", "逐 shape 扫描和保留分派"],
+              ["显存下降但吞吐下降", "资源目标相互权衡", "按部署约束判断可接受性"],
+              ["重复样本排名不稳", "测量噪声或频率/竞争", "隔离环境并增采样"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 10E：定位融合收益和退化边界",
+        "goal": "针对一个实际 Norm、RoPE 或门控路径比较分离和融合实现，并找到适用范围。",
+        "setup": ["固定正确的参考路径、目标设备和具体软件版本。", "选取多个 batch/hidden size/layout/dtype 代表 shape。"],
+        "steps": [
+          "先对所有路径执行 correctness、边界和精度回归。",
+          "在相同输入和计时边界下分别采集分离与融合的多批样本。",
+          "记录 kernel 数、临时显存、寄存器/资源、launch 与物理流量证据。",
+          "用系统时间线判断减少的工作是否位于关键路径，并检查并发/同步变化。",
+          "按 latency、吞吐和显存目标分别汇总 shape 分布，确定需回退的条件。"
+        ],
+        "acceptance": ["基线和候选语义相同，所有代表 shape 通过容差。", "计时和显存口径一致，原始样本保留。", "结论指出融合有益/退化的 shape 区间与证据，不做普遍排名。"],
+        "limitations": "单机微基准不能替代生产并发与服务负载；编译器和设备更新后必须重新确认融合边界。"
+      },
+      "exercises": [
+        {"question": "分离路径 8 μs、融合路径 9.2 μs，融合相对时间变化是多少？", "answer": "100·(9.2−8)/8=15%，即融合时间增加 15%。是否具有统计显著性还要看样本分布。"},
+        {"question": "融合减少临时显存但 P99 latency 增加，应如何做工程决策？", "answer": "分别报告显存与 P99 变化，核对两者计时/负载及 SLO 约束；若 latency 是硬门则不能用显存下降抵消失败，可考虑按 shape 分派或保留分离路径。"}
+      ]
+    }
+  ],
+  "chapterProject": {
+    "title": "综合项目：评估一个 Transformer 子图的融合前后边界",
+    "deliverables": [
+      "Norm、RoPE、门控激活和 epilogue 的数学/模型契约，含 dtype、layout、epsilon、position 与操作顺序。",
+      "独立参考实现、手算样例、边界输入和误差分布。",
+      "融合前后 kernel 时间线、临时显存、读写估算与目标 profiler 证据。",
+      "同口径多 shape latency/throughput 样本，明确编译、预热、分配和同步边界。",
+      "融合有效与退化的 shape 范围、版本/设备支持矩阵和 fallback 条件。",
+      "面向目标部署的结论：硬门、未知项、可接受 trade-off 和回归计划。"
+    ],
+    "rubric": [
+      ["数学契约", "25%", "算子公式、参数、layout 和顺序与模型一致。"],
+      ["正确性/误差", "25%", "独立参考、边界和数值容差充分。"],
+      ["性能诊断", "25%", "端到端样本、关键路径和资源证据一致。"],
+      ["融合边界", "15%", "明确收益与退化范围，而非一刀切结论。"],
+      ["复现", "10%", "环境、版本、命令、原始结果和 fallback 可审计。"]
+    ]
+  },
+  "references": [
+    {"title": "PyTorch LayerNorm documentation", "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.LayerNorm.html", "use": "LayerNorm 公开 API 参数与归一化形状语义；以实际版本为准。"},
+    {"title": "Root Mean Square Layer Normalization", "url": "https://arxiv.org/abs/1910.07467", "use": "RMSNorm 的原始方法背景与数学定义。"},
+    {"title": "RoFormer: Enhanced Transformer with Rotary Position Embedding", "url": "https://arxiv.org/abs/2104.09864", "use": "RoPE 旋转位置编码的算法背景；长上下文变体需另查模型来源。"},
+    {"title": "GLU Variants Improve Transformer", "url": "https://arxiv.org/abs/2002.05202", "use": "GLU 家族与 SwiGLU/GeGLU 相关模型讨论。"},
+    {"title": "PyTorch Scaled Dot Product Attention documentation", "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html", "use": "attention backend 与融合路径的框架接口背景；具体派发随 release/设备变化。"},
+    {"title": "NVIDIA CUDA C++ Programming Guide", "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/", "use": "CUDA 执行、内存和同步模型。"},
+    {"title": "NVIDIA Nsight Compute Profiling Guide", "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html", "use": "kernel 资源、流量和计算指标分析边界。"},
+    {"title": "NVIDIA Nsight Systems User Guide", "url": "https://docs.nvidia.com/nsight-systems/UserGuide/index.html", "use": "系统关键路径、同步、kernel 并发和时间线分析。"}
+  ],
+  "editorialNote": "本章手算数值均有假设，不是 GPU 性能测量。归一化、RoPE、量化和激活实现可能因模型、库和 release 不同；benchmark 结论必须绑定模型契约、设备、软件版本和计时边界。"
+}

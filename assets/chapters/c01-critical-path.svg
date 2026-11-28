@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 560" role="img" aria-labelledby="title desc">
+  <title id="title">并发时间线与请求关键路径</title>
+  <desc id="desc">CPU、GPU Stream A 和 GPU Stream B 三条泳道展示部分并行工作。请求依赖链在时间线上串起 Host submit、Kernel A、等待 A/B 完成和 Kernel C；总时长沿关键路径计算，而非把所有 kernel durations 相加。</desc>
+  <defs>
+    <style>
+      text{font-family:Inter,"Segoe UI",sans-serif;fill:#dce7f8}
+      .muted{fill:#9eafc7;font-size:16px}
+      .axis{stroke:#61738e;stroke-width:2}
+      .lane{stroke:#233149;stroke-width:1}
+      .cpu{fill:#26354d;stroke:#8da2bf;stroke-width:2}
+      .gpuA{fill:#145b55;stroke:#35d8b2;stroke-width:2}
+      .gpuB{fill:#25335f;stroke:#7c8cff;stroke-width:2}
+      .critical{fill:none;stroke:#fb7185;stroke-width:4;stroke-linecap:round;stroke-linejoin:round}
+      .dot{fill:#fb7185}
+    </style>
+  </defs>
+  <rect width="1280" height="560" rx="26" fill="#0b1220"/>
+  <text x="58" y="58" font-size="28" font-weight="700">端到端延迟由依赖图上的关键路径决定</text>
+  <text x="70" y="150" class="muted">CPU</text>
+  <text x="70" y="255" class="muted">Stream A</text>
+  <text x="70" y="360" class="muted">Stream B</text>
+  <text x="70" y="465" class="muted">时间 →</text>
+  <path class="lane" d="M175 178H1190M175 283H1190M175 388H1190"/>
+  <path class="axis" d="M175 420H1190"/>
+  <g stroke="#52647f"><path d="M230 414V426M430 414V426M630 414V426M830 414V426M1030 414V426"/></g>
+  <rect class="cpu" x="230" y="126" width="155" height="55" rx="12"/>
+  <text x="307" y="160" text-anchor="middle" font-size="17">提交 / 准备</text>
+  <rect class="gpuA" x="430" y="230" width="370" height="55" rx="12"/>
+  <text x="615" y="264" text-anchor="middle" font-size="18">Kernel A · 10 ms</text>
+  <rect class="gpuB" x="430" y="335" width="296" height="55" rx="12"/>
+  <text x="578" y="369" text-anchor="middle" font-size="18">Kernel B · 8 ms</text>
+  <rect class="gpuA" x="900" y="230" width="205" height="55" rx="12"/>
+  <text x="1002" y="264" text-anchor="middle" font-size="18">Kernel C · 3 ms</text>
+  <path class="critical" d="M385 180V207H430V228M800 207H870V228M1105 257H1150"/>
+  <circle class="dot" cx="385" cy="180" r="6"/><circle class="dot" cx="1150" cy="257" r="6"/>
+  <path d="M726 282C770 300 790 330 800 365" fill="none" stroke="#a78bfa" stroke-width="2" stroke-dasharray="6 7"/>
+  <text x="860" y="348" class="muted">C 等待依赖完成</text>
+  <rect x="230" y="470" width="900" height="55" rx="14" fill="#261b2b" stroke="#fb7185"/>
+  <text x="680" y="505" text-anchor="middle" font-size="18">关键路径 ≈ submit + max(A, B) + C；并行区间不可重复求和</text>
+</svg>

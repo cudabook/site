@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" role="img" aria-labelledby="title desc">
+  <title id="title">CUDA 异步时间线、Graph replay 与显存统计</title>
+  <desc id="desc">上方对照 CPU 提交与 GPU 执行的重叠时间线；下方展示 capture 后通过静态缓冲区 replay，以及 allocated 和 reserved 是不同内存统计口径。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#334155"/>
+    </marker>
+    <style>
+      text{font-family:system-ui,sans-serif;fill:#0f172a}
+      .cpu{fill:#dbeafe;stroke:#2563eb;stroke-width:1.5}
+      .gpu{fill:#dcfce7;stroke:#16a34a;stroke-width:1.5}
+      .pool{fill:#fef3c7;stroke:#d97706;stroke-width:2;rx:12}
+      .box{fill:#f8fafc;stroke:#64748b;stroke-width:2;rx:12}
+      .axis{stroke:#64748b;stroke-width:1.5}
+      .arrow{stroke:#334155;stroke-width:2;fill:none;marker-end:url(#arrow)}
+      .label{font-size:17px;font-weight:650}
+      .small{font-size:14px;fill:#334155}
+    </style>
+  </defs>
+  <rect width="960" height="420" fill="#fff"/>
+  <text x="32" y="40" font-size="24" font-weight="700">异步执行、静态重放与内存口径</text>
+  <text class="label" x="40" y="105">CPU</text>
+  <line class="axis" x1="120" y1="100" x2="900" y2="100"/>
+  <rect class="cpu" x="170" y="82" width="150" height="34" rx="6"/>
+  <text class="small" x="245" y="104" text-anchor="middle">提交 launch</text>
+  <rect class="cpu" x="390" y="82" width="120" height="34" rx="6"/>
+  <text class="small" x="450" y="104" text-anchor="middle">继续提交</text>
+  <text class="label" x="40" y="171">GPU</text>
+  <line class="axis" x1="120" y1="166" x2="900" y2="166"/>
+  <rect class="gpu" x="305" y="148" width="255" height="36" rx="6"/>
+  <text class="small" x="432" y="171" text-anchor="middle">kernel A → kernel B</text>
+  <path class="arrow" d="M245 119V140"/>
+  <path class="arrow" d="M450 119V140"/>
+  <rect class="box" x="62" y="240" width="230" height="102"/>
+  <text class="label" x="177" y="276" text-anchor="middle">静态输入地址</text>
+  <text class="small" x="177" y="304" text-anchor="middle">更新数据 → replay</text>
+  <rect class="box" x="360" y="240" width="220" height="102"/>
+  <text class="label" x="470" y="276" text-anchor="middle">Captured graph</text>
+  <text class="small" x="470" y="304" text-anchor="middle">固定工作序列</text>
+  <path class="arrow" d="M292 290H352"/>
+  <rect class="pool" x="654" y="232" width="250" height="52"/>
+  <text class="label" x="779" y="264" text-anchor="middle">reserved：allocator 池</text>
+  <rect class="box" x="654" y="302" width="250" height="52"/>
+  <text class="label" x="779" y="334" text-anchor="middle">allocated：活跃张量</text>
+  <text class="small" x="32" y="392">示意图：host 提交与设备执行可重叠；Graph/allocator 生命周期需按版本 API 验证。</text>
+</svg>

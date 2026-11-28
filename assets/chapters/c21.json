@@ -1,0 +1,51 @@
+{
+ "schemaVersion":1,"chapterId":"c21","title":"适配第一性问题：API 映射","subtitle":"把CUDA语义映射到目标运行时，而不是依赖字符串替换；先对齐生命周期、同步和错误模型。",
+ "estimatedStudyHours":6,"readingGuide":"每次映射都回答：两个API是否等价、参数是否等价、异步语义是否相同、资源所有权是否相同。表格只记录可核验的官方入口，不暗示源码兼容或性能等价。",
+ "outcomes":["建立CUDA到国产运行时的语义映射表","识别字符串替换不能覆盖的异步、错误和资源问题","组织多后端条件编译并保留统一测试","诊断迁移后能跑但慢的五类原因"],
+ "prerequisites":["理解第3章的stream、event、context和显存分配","会读PyTorch或C/C++后端接口","具备目标平台官方文档或已安装SDK"],
+ "roadmap":[["映射","列出API语义而非仅名字"],["边界","区分字符串替换和语义等价"],["组织","按后端隔离编译与注册"],["诊断","从分配、同步、库、布局、通信查慢点"]],
+ "notation":[["API映射","两个入口的参数、错误、所有权和并发语义对应关系"],["兼容层","把CUDA或通用API转发到目标运行时的框架或库，不保证性能等价"],["collective","跨设备数据交换原语，其语义包括序、秩、设备组和异常"],["事件","记录设备操作完成点，用于计时或依赖，不等同于阻塞"]],
+ "sections":[
+  {"id":"21.1","title":"CUDA API → 各家对应关系","purpose":"建立运行时、流、事件、显存和通信的语义映射，而不是单纯替换命名。",
+   "sections":[
+    {"heading":"21.1.1 从生命周期和所有权开始","paragraphs":["映射context、device、stream、event、allocator和错误处理时，先列出对象生命周期。cudaMalloc申请设备内存并由调用者释放；目标运行时可能把内存池和allocator绑定到框架；若映射只改函数名而保留资源所有权，可能发生重复释放、未归还池或跨进程泄漏。","CUDA stream提供异步执行和依赖语义；目标后端可能为default stream或独立队列提供不同默认行为。映射应明确哪条操作在何线程、何队列、何时可复用内存，以及host可见性是否一致。"],"equations":[{"label":"异步安全条件","mathml":"<mrow><mi>free</mi><mo>(</mo><mi>A</mi><mo>)</mo><mo>→</mo><mi>所有依赖</mi><mo>（</mo><mi>A</mi><mo>的</mo><msub><mi>stream</mi><mi>i</mi></msub><mo>）</mo><mtext>完成后</mtext></mrow>","explanation":"释放前必须保证读写操作都完成或同步系统已管理资源所有权。"}],"workedExamples":[{"title":"event计时映射","given":"代码使用目标平台event记录启动和结束并在host读取耗时。","steps":["确认event由目标设备实现创建，不可复用CUDA event对象。","在启动后和结束后分别记录目标event，并在同步后读取。","若读取前未同步，计时或完成状态可能不可靠。"],"conclusion":"计时与同步接口必须一起映射，不能只替换启动函数名。"}],"table":{"caption":"运行时语义映射清单","headers":["功能","CUDA语义","目标平台核验项"],"rows":[["设备/context","设备选择与上下文生命周期","初始化、线程、进程和fork行为"],["stream/队列","异步提交与默认流","优先级、capture、等待语义"],["event","设备或系统计时/依赖","阻塞、计时和多stream行为"],["allocator","设备内存和池所有权","缓存、碎片、释放和统计口径"],["collective","组、rank和数据顺序","组管理、超时、stream及重连"]]},"topicFigure":{"src":"assets/chapters/c21-overview.svg","alt":"CUDA API映射按设备、队列、事件、显存和collective五层展开。","caption":"先映射对象和语义，再映射函数名。"}},
+    {"heading":"21.1.2 collectives的进程组才是关键","paragraphs":["集合通信原语看似只是AllReduce等函数名替换，真正约束包括rank映射、进程组、设备切分、数据布局、stream和超时。NCCL与目标通信库可能使用不同初始化环境、组成员和重连策略，不能把同一代码直接跨后端运行而假定结果相同。","映射时保留统一通信抽象，底层适配自己的初始化和destroy。每次运行记录world size、rank、拓扑和是否使用多进程；跨节点时先验证可达性，再验证带宽和顺序。"],"commonErrors":["把collective函数替换后忽略process group", "host同步代替stream等待掩盖异步错误", "不记录通信超时和rank分布"]}
+   ],
+   "lab":{"title":"实验21A：映射最小stream/event程序","goal":"确认目标后端的设备、队列、事件和显存语义。","setup":["准备一个拷贝→kernel→拷贝的最小程序和目标SDK。", "固定目标设备SKU、驱动/固件、SDK与框架版本，并保存参考输入及原始日志。"],"steps":["分别建立目标设备与默认队列。","提交拷贝和简单kernel并记录event。","不在host端观察前查询异步状态。","释放分配前等待所有读取完成。","注入一个错误并检查sticky/error传播。","保存官方API映射和版本。"],"acceptance":["能解释三个阶段的完成依赖","计时只在同步或event完成后读取","错误和释放行为有真实程序验证"],"limitations":"官方文档可以证明接口存在，不证明特定SKU的性能或兼容。"},
+   "exercises":[{"question":"一个迁移函数把cudaStreamSynchronize替换为目标同步API后测试全部通过，是否足以保证等价？","answer":"不够，还需核验队列生命周期、默认流、捕获、跨设备和错误语义。"},{"question":"为什么collective替换不能只改库名？","answer":"rank组、初始化、拓扑、流、布局和超时可能不同。"}]
+  },
+  {"id":"21.2","title":"字符串级迁移的边界：cuda→musa、nccl→mccl 能覆盖多少","purpose":"区分名称替换、兼容层和真实语义迁移，以避免过度乐观。",
+   "sections":[
+    {"heading":"21.2.1 名称替换的覆盖面","paragraphs":["字符串替换能覆盖直接同名API、头文件别名或一对一宏，但不能覆盖不同参数顺序、枚举、指针所有权、错误码、流捕获、内存分配器或编译宏。若兼容层声明CUDA兼容，仍需逐个API、模型算子和示例验证；兼容不是数学证明。","NCCL→MCcl或其他collective库同理：初始化和常用reduce操作可能有对应入口，但拓扑发现、超时、内存注册、异常恢复和stream语义需分别检查。"],"equations":[{"label":"迁移覆盖率","mathml":"<mrow><mi>C</mi><mo>=</mo><mfrac><mi>已语义验证API数</mi><mi>目标源码使用API数</mi></mfrac></mrow>","explanation":"只替换文本不计入已验证API。"}],"workedExamples":[{"title":"同名函数但参数对象不同","given":"一个stream函数同名但目标版本要求显式device handle。","steps":["检查源码参数是否由目标device context生成。","确认默认转换是否只适用于单device。","多device代码补充显式handle并回归。"],"conclusion":"名称相同不足以证明调用等价。"}],"topicFigure":{"src":"assets/chapters/c21-overview.svg","alt":"迁移四级阶梯：文本替换、兼容层、语义验证、性能验收。","caption":"字符串替换只能到达第一阶。"},"commonErrors":["把compat macro看作性能或全部API兼容","把一个小示例成功推广为整模型兼容","忽略枚举和错误码差异"]},
+    {"heading":"21.2.2 建立兼容边界清单","paragraphs":["在源码中维护runtime capability表：所用API、目标平台版本、参数差异、回退实现、测试结果和owner。能力检查应由编译期宏或运行时feature probe完成，禁止在分支中猜测。","迁移PR中增加差异测试：不只跑目标示例，还要覆盖异步释放、跨stream、错误、collective和多进程。 每个差异用最小复现覆盖参数、返回码和队列完成顺序，避免把编译通过误判为运行时语义一致。"],"commonErrors":["缺少feature probe","未为等价替代保留源码注释","把兼容表只放在Wiki而不随代码"]}
+   ],
+   "lab":{"title":"实验21B：字符串替换边界审计","goal":"找出纯文本迁移遗漏的语义差异。","setup":["选择一个包含stream、event、allocator和collective的小程序。", "固定目标设备SKU、驱动/固件、SDK与框架版本，并保存参考输入及原始日志。"],"steps":["列出所有CUDA/API符号及参数。","对目标文档逐项建立对应关系。","执行直接替换与兼容层分支。","注入异步和错误场景。","记录仍需手写的代码和测试缺口。"],"acceptance":["API覆盖率有分母和核验状态","至少发现一个异步或资源差异","兼容与性能结论分开"],"limitations":"无法证明未列出的vendor API兼容。"},
+   "exercises":[{"question":"10个API中只验证了3个直接替换，能否报告90%迁移？","answer":"不能，只有已语义验证API计入分子，未验证API应保留为风险。"},{"question":"兼容层和等价实现的区别是什么？","answer":"兼容层只提供可编译/可调用入口；等价实现还需语义、精度和必要性能验证。"}]
+  },
+  {"id":"21.3","title":"多后端条件编译的组织方式","purpose":"用清晰边界隔离后端宏、构建产物、框架注册和测试。",
+   "sections":[
+    {"heading":"21.3.1 后端身份与通用抽象分离","paragraphs":["源码应区分通用算法、后端抽象和后端实现。通用算法只依赖张量、设备、stream和通信能力；后端实现提供allocator、kernel、库调用和同步。编译宏例如USE_NPU应控制头文件和符号，不应散布在模型循环或数值逻辑中。","每个后端构建独立产物并在安装时声明；运行时只加载匹配设备和SDK的插件。框架dispatch或PrivateUse1可用于统一算子入口，但必须保留meta、kernel和错误处理。"],"equations":[{"label":"构建图","mathml":"<mrow><mi>通用算法</mi><mo>→</mo><mi>后端抽象</mi><mo>→</mo><mrow><mo>{</mo><mi>后端A</mi><mo>,</mo><mi>后端B</mi><mo>}</mo></mrow></mrow>","explanation":"共同逻辑向下依赖抽象；后端实现不得向上污染通用算法。"}],"workedExamples":[{"title":"stream参数穿透","given":"通用算子需要异步执行，后端实现使用不同队列类型。","steps":["抽象传递不暴露特定队列类型的stream handle或通用wait token。","每个后端转换为本地队列并注册依赖。","统一测试核验提交、完成和错误传播。"],"conclusion":"抽象只暴露必要能力，不能假设一个厂商流对象。"}],"topicFigure":{"src":"assets/chapters/c21-overview.svg","alt":"通用算法通过后端抽象调用不同厂商实现的依赖图。","caption":"宏只决定编译入口，不写进核心数学。"},"commonErrors":["在每个数学分支写宏", "把vendor库直接暴露给顶层模型", "一个包同时输出多个不兼容二进制而不标版本"]},
+    {"heading":"21.3.2 构建产物和版本门","paragraphs":["构建系统记录编译器、目标架构、SDK、驱动最小兼容和ABI。若源码和二进制组合不受支持，应在加载时明确失败并提示缺少的版本，而不是进入fallback后得到错误结果。","测试矩阵按后端、精度、shape和框架运行。在未拥有目标平台时可运行mock/CPU参考，但不能声称目标平台通过。 失败测试应保留编译器诊断和动态库加载路径，便于区分ABI冲突、符号缺失与目标架构不匹配。"],"commonErrors":["二进制加载后才发现ABI不兼容","只构建一个后端分支就宣称多后端支持","mock测试被报为真机精度"] }
+   ],
+   "lab":{"title":"实验21C：最小多后端构建","goal":"让通用算子同时具备参考、模拟和厂商后端入口。","setup":["建立CMake或包构建入口和三个后端分支。", "固定目标设备SKU、驱动/固件、SDK与框架版本，并保存参考输入及原始日志。"],"steps":["定义通用函数和后端接口。","为CPU或参考实现建立默认分支。","为目标后端添加注册和feature probe。","构建至少一个目标版本并运行一致性测试。","记录二进制ABI和加载失败信息。"],"acceptance":["通用算法不包含vendor类型","构建产物标注SDK和目标架构","参考、目标和mock测试结果分开"],"limitations":"目标平台缺失时只报告本地验证状态。"},
+   "exercises":[{"question":"一个宏在800行模型代码中出现，组织上有什么风险？","answer":"后端分支污染数学逻辑，易漏分支、难回归且版本组合爆炸。"},{"question":"二进制加载失败时应采取什么策略？","answer":"明确拒绝或回退到已验证实现并报告原因，不静默使用未知实现。"}]
+  },
+  {"id":"21.4","title":"迁移后「能跑但慢」的五个原因","purpose":"按证据链诊断迁移后低性能，而不是先猜厂商算子慢。",
+   "sections":[
+    {"heading":"21.4.1 分配、同步、布局、回退和通信","paragraphs":["五类常见原因是：框架仍频繁分配或复制；host/device同步把异步流水截断；数据layout、stride或padding不适配目标；目标算子缺失后走慢的通用或CPU回退；通信、拓扑或错误握手成为瓶颈。每类都要用trace、计数器或日志定位，而不是只看总延迟。","先检查分配器与中间张量，再看同步与CPU等待，之后检查算子选择、layout和通信。这个顺序避免在通信未饱和时盲目优化kernel。 用时间线确认这些阶段是否重叠，并优先处理占据关键路径的等待；并行区间时长不可直接相加。"],"equations":[{"label":"端到端分解","mathml":"<mrow><msub><mi>T</mi><mi>end</mi></msub><mo>=</mo><msub><mi>T</mi><mi>compute</mi></msub><mo>+</mo><msub><mi>T</mi><mi>copy</mi></msub><mo>+</mo><msub><mi>T</mi><mi>sync</mi></msub><mo>+</mo><msub><mi>T</mi><mi>comm</mi></msub><mo>+</mo><msub><mi>T</mi><mi>launch</mi></msub></mrow>","explanation":"重叠时不能简单相加作为关键路径；公式用于候选项分解，不是trace替代。"}],"workedExamples":[{"title":"每次同步增加两次延迟","given":"基准端到端1.2s，trace发现host同步后有三个空闲区。","steps":["记录空闲区总计并确认是否等待目标设备事件或通信。","在受控运行中移除不必要同步，保留资源所有权等待。","若端到端下降且精度、错误门通过，则同步是局部瓶颈。"],"conclusion":"同步优化可能无关峰值算力，先用证据确认。"}],"table":{"caption":"能跑但慢诊断表","headers":["原因","症状","证据","下一步"],"rows":[["分配/复制","显存带宽和host拷贝高","allocator/trace","复用与缓冲池"],["同步","host等待和流空闲","systems trace","减少同步点"],["layout","库反复转置或format转换","算子参数/log","统一layout"],["回退","通用或CPU算子频繁出现","dispatch trace","替换或实现目标kernel"],["通信","rank不均和等待","collective trace","拓扑、组和重叠"]]},"commonErrors":["直接优化计算而忽略分配和同步","把CPU时间和关键路径时间相加","只看平均延迟不看P99"]},
+    {"heading":"21.4.2 修复后重新建立基线","paragraphs":["每次修复只改变一个候选因素，并在相同精度、shape、并发和版本下重测。保存修复前后原始样本、trace和失败日志。若优化只改善微基准却破坏端到端质量或稳定性，则不能升级为目标结论。","回退、layout和通信修复可能相互影响：统一layout后回退消失、通信可能更多或更少。需要用目标端到端回归而不是局部指标完成验收。 应固定请求长度、并发度和输入顺序复测，并同时检查P50、P99、错误率与资源峰值是否满足原门槛。"],"commonErrors":["一次改多个参数不能归因","只看kernel时间忽略资源和尾延迟","没有在修复后重跑精度"] }
+   ],
+   "lab":{"title":"实验21D：慢迁移五因定位","goal":"按分配、同步、layout、回退和通信五类定位端到端瓶颈。","setup":["准备目标模型、固定shape和至少一次系统/框架trace。", "固定目标设备SKU、驱动/固件、SDK与框架版本，并保存参考输入及原始日志。"],"steps":["记录分配、拷贝、同步和通信区间。","统计每个算子的后端和回退次数。","检查layout、stride和库选择。","逐项修复并保持其他变量不变。","重跑精度、延迟和长跑门。"],"acceptance":["每个候选都有trace证据","修复前后使用相同输入与版本","最终结论区分关键路径和并行工作"],"limitations":"低开销trace可能改变时序，应同时保留无profiler基线。"},
+   "exercises":[{"question":"框架trace显示大量host同步，该修什么？","answer":"先确认同步等待的资源或事件是否必要，再用异步队列、完成回调或合并等待设计替代不必要同步。"},{"question":"一个目标kernel只快5%，但总端到端慢，可能是什么？","answer":"目标kernel可能不在关键路径、存在回退、分配或通信重叠，需看端到端trace。"}]
+  }
+ ],
+ "chapterProject":{"title":"项目：CUDA到九家后端的最小API映射表","deliverables":["列出device、context、stream、event、allocator、collective及至少十个算子入口","标注参数、错误、生命周期、版本和官方文档","给出四个分支的条件编译设计","提交能跑但慢的诊断表"],"rubric":[["语义完整","35%","映射含异步、资源和错误"],["边界准确","25%","不夸大字符串替换"],["构建组织","20%","宏隔离且产物版本化"],["诊断证据","20%","慢点有trace或计数器"]]},
+ "references":[
+  {"title":"NVIDIA CUDA Programming Guide","url":"https://docs.nvidia.com/cuda/cuda-programming-guide/","use":"核验context、stream、event、allocation和异步语义。"},
+  {"title":"NVIDIA NCCL documentation","url":"https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/index.html","use":"核验process group、collective和stream语义。"},
+  {"title":"PyTorch custom operator documentation","url":"https://pytorch.org/docs/stable/library.html","use":"核验后端算子注册、schema和autograd入口。"},
+  {"title":"昇腾CANN官方文档","url":"https://www.hiascend.com/document","use":"按具体版本核验Ascend运行时和通信入口。"},
+  {"title":"摩尔线程MUSA开发者文档","url":"https://developer.mthreads.com/","use":"按具体版本核验MUSA运行时与兼容入口。"}
+ ],
+ "editorialNote":"本章映射只说明需要核验的语义维度，不声明厂商API逐项兼容或等价；兼容结论必须绑定具体版本、SKU和实测。"
+}

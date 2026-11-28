@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 860" role="img" aria-labelledby="title desc">
+  <title id="title">Attention 分块、online softmax 与 KV 管理</title>
+  <desc id="desc">展示 QK score、softmax 和 V 的注意力流程，key/value 分块通过在线最大值和分母状态合并；下方展示 decode 的 split-KV、paged cache 和变长序列表示。</desc>
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;fill:#162a43}
+      .h{font-size:27px;font-weight:700}.s{font-size:18px;font-weight:650}.t{font-size:16px}
+      .sm{font-size:14px}.box{stroke:#355b79;stroke-width:2}.line{stroke:#355b79;stroke-width:3;fill:none}
+    </style>
+    <marker id="arr" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#355b79"/>
+    </marker>
+  </defs>
+  <rect width="1280" height="760" fill="#f7fafc"/>
+  <text x="54" y="58" class="h">Attention：数学定义、分块归约与 KV 组织</text>
+  <text x="56" y="103" class="s">Scaled dot-product attention</text>
+  <g transform="translate(60 126)" text-anchor="middle">
+    <rect x="0" y="0" width="190" height="94" rx="10" fill="#dcecf4" class="box"/>
+    <text x="95" y="35" class="s">Q × Kᵀ</text><text x="95" y="66" class="sm">score tile</text>
+    <path d="M197 47H248" class="line" marker-end="url(#arr)"/>
+    <rect x="263" y="0" width="190" height="94" rx="10" fill="#e7e2f5" class="box"/>
+    <text x="358" y="35" class="s">scale + mask</text><text x="358" y="66" class="sm">d⁻¹ᐟ² · M</text>
+    <path d="M460 47H511" class="line" marker-end="url(#arr)"/>
+    <rect x="526" y="0" width="190" height="94" rx="10" fill="#e1f1e7" class="box"/>
+    <text x="621" y="35" class="s">softmax</text><text x="621" y="66" class="sm">稳定归一化</text>
+    <path d="M723 47H774" class="line" marker-end="url(#arr)"/>
+    <rect x="789" y="0" width="190" height="94" rx="10" fill="#fff0d9" class="box"/>
+    <text x="884" y="35" class="s">weights × V</text><text x="884" y="66" class="sm">输出累积</text>
+    <path d="M986 47H1037" class="line" marker-end="url(#arr)"/>
+    <rect x="1052" y="0" width="145" height="94" rx="10" fill="#dcecf4" class="box"/>
+    <text x="1124" y="54" class="s">O</text>
+  </g>
+  <text x="58" y="253" class="s">online softmax：每个 KV tile 更新 (m, l, o)，共同尺度下合并</text>
+  <g transform="translate(60 275)">
+    <rect x="0" y="0" width="245" height="96" rx="10" fill="#e7e2f5" class="box"/>
+    <text x="122" y="34" text-anchor="middle" class="s">KV tile A</text><text x="122" y="66" text-anchor="middle" class="t">局部 (mₐ, lₐ, oₐ)</text>
+    <rect x="0" y="116" width="245" height="96" rx="10" fill="#dcecf4" class="box"/>
+    <text x="122" y="150" text-anchor="middle" class="s">KV tile B</text><text x="122" y="182" text-anchor="middle" class="t">局部 (mᵦ, lᵦ, oᵦ)</text>
+    <path d="M254 48L325 94" class="line" marker-end="url(#arr)"/>
+    <path d="M254 164L325 116" class="line" marker-end="url(#arr)"/>
+    <rect x="340" y="66" width="300" height="96" rx="10" fill="#e1f1e7" class="box"/>
+    <text x="490" y="101" text-anchor="middle" class="s">重标尺度并合并</text>
+    <text x="490" y="133" text-anchor="middle" class="t">m=max(mₐ,mᵦ) · 合并 l,o</text>
+    <path d="M648 114H720" class="line" marker-end="url(#arr)"/>
+    <rect x="735" y="66" width="205" height="96" rx="10" fill="#fff0d9" class="box"/>
+    <text x="837" y="101" text-anchor="middle" class="s">最终归一化</text>
+    <text x="837" y="133" text-anchor="middle" class="t">O = o / l</text>
+    <text x="982" y="89" class="t">无需保存完整</text>
+    <text x="982" y="116" class="t">Lq × Lk 概率矩阵</text>
+    <text x="982" y="151" class="sm">数值顺序仍影响舍入</text>
+  </g>
+  <line x1="54" y1="526" x2="1226" y2="526" stroke="#c7d4df" stroke-width="2"/>
+  <text x="56" y="566" class="s">Decode / serving：并行拆分、非连续 KV pages 与变长输入</text>
+  <g transform="translate(60 590)">
+    <text x="0" y="24" class="t">KV decode split</text>
+    <rect x="0" y="38" width="120" height="42" rx="5" fill="#dcecf4" class="box"/>
+    <rect x="128" y="38" width="120" height="42" rx="5" fill="#e7e2f5" class="box"/>
+    <rect x="256" y="38" width="120" height="42" rx="5" fill="#e1f1e7" class="box"/>
+    <rect x="384" y="38" width="120" height="42" rx="5" fill="#fff0d9" class="box"/>
+    <text x="60" y="65" text-anchor="middle" class="sm">split 0</text>
+    <text x="188" y="65" text-anchor="middle" class="sm">split 1</text>
+    <text x="316" y="65" text-anchor="middle" class="sm">split 2</text>
+    <text x="444" y="65" text-anchor="middle" class="sm">split 3</text>
+    <text x="520" y="64" class="sm">局部状态 → 合并；粒度随实现/负载选择</text>
+    <text x="0" y="124" class="t">Paged cache</text>
+    <g transform="translate(0 138)">
+      <rect x="0" y="0" width="110" height="42" fill="#dcecf4" class="box"/><text x="55" y="27" text-anchor="middle" class="sm">逻辑页 0</text>
+      <rect x="116" y="0" width="110" height="42" fill="#e7e2f5" class="box"/><text x="171" y="27" text-anchor="middle" class="sm">逻辑页 1</text>
+      <rect x="232" y="0" width="110" height="42" fill="#e1f1e7" class="box"/><text x="287" y="27" text-anchor="middle" class="sm">逻辑页 2</text>
+      <path d="M360 21H420" class="line" marker-end="url(#arr)"/>
+      <rect x="438" y="0" width="110" height="42" fill="#fff0d9" class="box"/><text x="493" y="27" text-anchor="middle" class="sm">物理块 C</text>
+      <rect x="554" y="0" width="110" height="42" fill="#e7e2f5" class="box"/><text x="609" y="27" text-anchor="middle" class="sm">物理块 A</text>
+      <rect x="670" y="0" width="110" height="42" fill="#dcecf4" class="box"/><text x="725" y="27" text-anchor="middle" class="sm">物理块 F</text>
+      <text x="800" y="27" class="sm">页表映射；尾页可有 slack</text>
+    </g>
+    <text x="0" y="222" class="t">Ragged batch</text>
+    <g transform="translate(150 197)">
+      <rect x="0" y="0" width="200" height="38" rx="5" fill="#e1f1e7" class="box"/><text x="100" y="25" text-anchor="middle" class="sm">序列 A：有效长度较短</text>
+      <rect x="210" y="0" width="270" height="38" rx="5" fill="#dcecf4" class="box"/><text x="345" y="25" text-anchor="middle" class="sm">序列 B：有效长度较长</text>
+      <text x="500" y="25" class="sm">packed 边界需逐序列验证</text>
+    </g>
+  </g>
+  <text x="56" y="842" class="sm">概念图；不声明特定 FlashAttention/vLLM release 的 API、backend 支持或性能结果。</text>
+</svg>

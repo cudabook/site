@@ -1,0 +1,840 @@
+{
+  "schemaVersion": 1,
+  "chapterId": "c16",
+  "title": "ATen 与 Dispatcher",
+  "subtitle": "从算子契约到后端内核：沿着 schema、DispatchKey 与注册路径理解一次调用如何落到设备。",
+  "estimatedStudyHours": 11,
+  "readingGuide": "建议先读 16.1 建立算子契约，再读 16.2–16.4 理解分发与后端接入，最后用 16.5 的注册练习和 16.6 的诊断清单验证。阅读时将“能执行”与“执行了预期 kernel”分开：记录 schema、设备、dtype、stride、autograd 状态、编译模式和实际命中的实现。本文以 PyTorch 2.7 API 文档及 v2.7.1 源码标签为版本锚点；不同版本的内部 key 集合与注册细节应以对应源码为准。",
+  "outcomes": [
+    "读懂 ATen 算子 schema 中参数、返回值、可选值与 alias/mutation 注解，并说明它们为何影响变换正确性。",
+    "解释 Dispatcher 根据 DispatchKeySet 选择实现的基本过程，区分 key 生成、优先级选择与 wrapper redispatch。",
+    "识别隐式 fallback、CPU 拷贝、复合实现和未注册设备等“能运行但路径不对”的现象。",
+    "用 PyTorch 2.7 的 torch.library 注册自定义算子的设备实现、FakeTensor 实现及 autograd 公式。",
+    "说明 PrivateUse1 可用于第三方设备后端接入，但并非自动获得完整设备、编译和生态支持。",
+    "为 custom op 建立可测试的 schema、形状/数值、梯度、编译和目标设备验收矩阵。"
+  ],
+  "prerequisites": [
+    "熟悉 Tensor 的 shape、dtype、device、stride 与 view/alias 概念。",
+    "能够阅读基本 C++/Python 函数签名，并理解反向传播的链式法则。",
+    "建议先完成 c15，了解一次 eager 调用的前端、中端、后端路径。"
+  ],
+  "roadmap": [
+    [
+      "1 · 契约",
+      "由 schema 定义输入输出、alias/mutation 与错误边界。"
+    ],
+    [
+      "2 · 路由",
+      "追踪 key set、wrapper/redispatch 和目标 backend 注册。"
+    ],
+    [
+      "3 · 语义",
+      "分别验证真实 kernel、FakeTensor 元数据与 autograd 公式。"
+    ],
+    [
+      "4 · 系统",
+      "在 eager/compile 与目标设备上检查实际落点和资源成本。"
+    ],
+    [
+      "5 · 验收",
+      "用可复现测试覆盖正常、边界及明确不支持的组合。"
+    ]
+  ],
+  "resources": [],
+  "notation": [
+    [
+      "MiB / GiB",
+      "MiB=2^20 bytes，GiB=2^30 bytes；GB 表示十进制 10^9 bytes。"
+    ],
+    [
+      "host / device time",
+      "host 为 CPU wall-clock；device time 为已完成 CUDA event 边界内区间，二者不可混用。"
+    ],
+    [
+      "alias / mutation",
+      "schema 中的别名和可变性按算子可观察语义理解，不等同于 Python 对象身份。"
+    ],
+    [
+      "教学算例",
+      "示例数字均为代数推导或显式假设，不是目标 GPU 实测 benchmark。"
+    ]
+  ],
+  "sections": [
+    {
+      "id": "16.1",
+      "title": "算子表与 schema：别名注解决定能否重排",
+      "purpose": "依据 ATen schema 判定别名与 mutation 契约是否足以支持安全重排，并用切片实例区分 alias 关系和实际重叠。",
+      "sections": [
+        {
+          "heading": "从函数签名到可检查的算子契约",
+          "paragraphs": [
+            "ATen 算子并不只是一个 C++ 函数名。schema 记录算子名称、参数与返回值类型、可选参数和容器结构；调度器与工具链依赖它来识别调用边界。比如 `Tensor(a) x` 与 `Tensor(a!) x` 表达的别名和可变性不同，若实现原地写入却声明为纯函数，优化器就可能在错误假设下重排或复用结果。",
+            "阅读 schema 时先逐个标出输入、输出的类型和 alias set，再问算子是否修改输入、输出是否与输入共享存储、哪些参数是可选或有默认值。`!` 是可变性标记，括号内字母用于表达别名关系；标注必须与实现一致。schema 不是性能承诺，也不单独证明算子线程安全或数值确定性。",
+            "别名信息直接关联 functionalization、AOTAutograd 和图变换。若算子返回输入的 view，却把返回值说成新分配张量，图系统可能错误消除副本或允许不安全的 in-place 更新。反过来，过度声明 mutation 会限制重排并触发不必要的拷贝，因此应按可观察语义精确描述，而不是为了“让注册通过”随意增删标记。 公共算子接口还应说明 shape 约束、dtype/device 支持和错误条件；这些往往无法完整写进 schema，需要文档及测试补足。新增 overload 或修改参数顺序会影响调用方兼容性。把 schema 当作 API 版本的一部分管理，先在 CPU、目标设备及 FakeTensor 路径测试相同的边界条件。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c16-overview.svg",
+            "alt": "ATen schema → DispatchKeySet → backend kernel，schema 另连 Fake/meta 与 Autograd 注册分支。 重点看 schema 及其 alias/mutation 契约如何约束后续算子变换。",
+            "caption": "schema 影响可观察别名和 mutation 约束；图中关系不编码两个 view 的实际 offset 或重叠长度。"
+          },
+          "equations": [
+            {
+              "label": "别名与可观察共享",
+              "mathml": "<mrow><mi>schemaAlias</mi><mo>(</mo><mi>x</mi><mo>,</mo><mi>y</mi><mo>)</mo><mo>⇒</mo><mi>mayShare</mi><mo>(</mo><msub><mi>storage</mi><mi>x</mi></msub><mo>,</mo><msub><mi>storage</mi><mi>y</mi></msub><mo>)</mo></mrow>",
+              "explanation": "schema alias 表达可能共享关系，不给出两个 view 的元素区间重叠量。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "切片 view 的重叠区间",
+              "given": "底层 storage 有 20 个 FP32 元素；A=x[2:10]，B=x[7:12]，切片按左闭右开索引且共享同一 storage。",
+              "steps": [
+                "A 覆盖索引 2–9，共 8 个元素；B 覆盖索引 7–11，共 5 个元素。",
+                "相交索引为 7、8、9，共 3 个元素。",
+                "alias 注解可表达共享关系，但重叠数来自具体切片区间而不是 schema。"
+              ],
+              "conclusion": "索引区间 [2,10) 与 [7,12) 相交于 3 个元素；这个重叠来自给定 view 的 offset/length，schema alias 注解本身不编码该数字。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "推导 alias 约束如何影响重排",
+              "paragraphs": [
+                "考虑 `y = op(x)` 后再执行 `x.add_(1)`。若 `op` 被声明为无副作用且新建输出，编译器可以合法地把 `op(x)` 提前或延后；若实际返回的是 x 的别名，这样的重排可能改变 y 的内容。关键并非实现内部是否“通常复制”，而是所有合法输入上暴露给调用者的别名与写入行为。",
+                "调试别名行为时同时观察 Python 对象标识、storage/data pointer、版本计数和内容变化，但不要把单一指针检查当成跨设备 API 契约。对 view、切片和非连续张量，还需验证 strides 与 offset。若一个输出可能与多个输入共享存储，schema 应表达对应 alias set；无法保证别名时，返回独立结果通常更容易组合和优化。",
+                "复合实现也受契约约束：以已有算子组合实现新算子时，应确保 dtype promotion、广播、错误和 mutation 规则与声明一致。对于不支持的输入，明确报错通常比静默拷贝到 CPU 或改变精度更可诊断。测试既要覆盖正常 contiguous 输入，也要覆盖 view、零维张量、空维度以及 alias 冲突等边界。 版本升级时可对照版本化的 ATen native_functions.yaml 和生成 schema，确认目标版本的 operator overload 与 alias 注解。内部生成代码不是稳定的扩展 ABI；扩展宜尽量使用公开 API，且在升级 PyTorch 后重新编译并重跑语义测试。"
+              ],
+              "commonErrors": [
+                "用 schema 之外的实现假设替代 alias 标注。",
+                "把返回 view 当成独立存储，或把可变输入标为只读。",
+                "只测 contiguous 输入，漏掉 stride、空张量和 alias 边界。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "用 schema 之外的实现假设替代 alias 标注。",
+        "把返回 view 当成独立存储，或把可变输入标为只读。",
+        "只测 contiguous 输入，漏掉 stride、空张量和 alias 边界。"
+      ],
+      "lab": {
+        "title": "实验 16.1：验证算子表与 schema：别名注解决定能否重排",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证算子表与 schema：别名注解决定能否重排的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "schema 显示两个输出同属 alias set `a`，已知元素数分别为 12 和 8。能否据此得出它们重叠 8 个元素？",
+          "answer": "不能。alias set 表示可能共享或关联存储，不给出重叠区间和 offset。即使相同 storage，view 也可能覆盖不同区间；应根据算子语义检查 offset/stride 与实际写入范围。"
+        },
+        {
+          "question": "一个声明为只读的算子实际对输入调用原地更新。指出一项可能后果并给出测试。",
+          "answer": "图变换可能把它重排或复用，从而产生静默错误。用输入副本比较调用前后内容，并检查 schema 的 mutation 标记；再测试调用后对别名 view 的可观察变化。"
+        }
+      ]
+    },
+    {
+      "id": "16.2",
+      "title": "DispatchKey 四层优先级",
+      "purpose": "沿 DispatchKeySet、wrapper 与 redispatch 追踪候选实现，同时区分教学模型和 PyTorch 2.7 的真实优先级规则。",
+      "sections": [
+        {
+          "heading": "从 Tensor key set 到选中实现",
+          "paragraphs": [
+            "Dispatcher 的核心工作不是按设备名称做一条简单 if/else，而是结合算子 schema、参与 Tensor 的 dispatch keys 与线程局部状态，形成候选 key set，并按运行时规定的优先顺序选择适用实现。具体 key 集合与优先级属于版本实现细节；PyTorch 2.7 的内部顺序应以 v2.7.1 源码为准。",
+            "为便于诊断，可把调用概念化为四步：构造 key set、选择当前最高优先级的处理层、由 wrapper 做额外工作或 redispatch、最终进入设备/CPU kernel 或 fallback。这个分层是解释路径的教学模型，不是对每个算子固定存在四个 wrapper 的保证。Tensor 类型、TLS include/exclude 状态和 autocast 等都可能改变候选集合。",
+            "Autograd、autocast、Functionalize、Python 与后端 key 的作用各不相同。某些层会处理输入后通过 redispatch 让后续 key 继续工作；因此看到一个 wrapper 被选中，不代表底层 kernel 已执行。调试时将 wrapper 处理与最终 backend kernel 分开记录。 不要根据 `tensor.device` 单独推断分发结果。复合算子可能展开为其他算子，多个张量也可能影响 key set；有些行为受 grad mode、autocast 状态或 dispatch mode 影响。精确追踪时应在相同 PyTorch build、设备、TLS 状态和输入组合下复现。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c16-overview.svg",
+            "alt": "ATen schema → DispatchKeySet → backend kernel，schema 另连 Fake/meta 与 Autograd 注册分支。 重点看 DispatchKeySet 到 backend 的选择路径，以及 wrapper 的 redispatch 边界。",
+            "caption": "图只概括分发职责；PyTorch 2.7 的真实 key 顺序和 redispatch 以该版本实现及运行上下文为准。"
+          },
+          "equations": [
+            {
+              "label": "分发选择的抽象",
+              "mathml": "<mrow><msub><mi>k</mi><mi>selected</mi></msub><mo>=</mo><mtext>first applicable key in runtime priority order</mtext></mrow>",
+              "explanation": "概念表达式；真实 key set 与顺序依 PyTorch 2.7 版本及运行上下文而定。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "按题设计算 redispatch 次数",
+              "given": "假设调用经历 3 个 wrapper，每层完成工作后排除自身并 redispatch，随后命中一个 backend key；这是教学计数，不代表固定 PyTorch 路径。",
+              "steps": [
+                "wrapper 选择次数为 3，每层各触发一次 redispatch。",
+                "随后 backend 被选择 1 次，总选择次数为 3+1=4。",
+                "真实顺序由版本、key set 与上下文决定，须在目标版本验证。"
+              ],
+              "conclusion": "在题设的 3 个 wrapper 加 1 个 backend 选择下，共有 4 次选择；真实 PyTorch 路径由版本、key set 与上下文决定，不能据此推断固定 wrapper 数。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "Wrapper、redispatch 与优先级边界",
+              "paragraphs": [
+                "redispatch 表示当前层在完成职责后再次进入 Dispatcher，并通常排除已处理的 key 或使用调整后的 key set。它避免每个 wrapper 都直接调用硬编码后端函数，也使多个跨切面行为组合。若 wrapper 忘记 redispatch、错误改变参数或造成递归，症状可能是调用失败、重复包装或意外 fallback。",
+                "“四层优先级”不应背成一份跨版本不变的键顺序表。新增功能、特定 dispatch mode 或 backend registration 都可能改变真实选择。稳定的排查问题是：当前 key set 含哪些 key？哪个注册匹配？该实现是否 redispatch？最后执行哪个 backend kernel？",
+                "可使用 PyTorch 的 dispatch 日志/调试构建或简化算子复现路径，并对照 v2.7.1 的 Dispatcher 源码。不要在生产中依赖未公开的内部调试接口。测试要覆盖 grad enabled/disabled、autocast 开关、tensor subclass 或 dispatch mode（若目标场景确实使用）。 数值正确不等于分发正确：CPU fallback 可能使结果完全正确，却造成设备拷贝和同步；autograd wrapper 也可能让前向正确而 backward 缺少支持。验收时应同时检查结果、梯度、设备、执行时间线和目标 kernel 是否被调用。"
+              ],
+              "commonErrors": [
+                "把 dispatch 说成只按 device 字段查找一个 kernel。",
+                "认为 wrapper 命中就意味着后端 kernel 已执行。",
+                "把教学用四步解释当作固定、完整的内部 key 顺序。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "把 dispatch 说成只按 device 字段查找一个 kernel。",
+        "认为 wrapper 命中就意味着后端 kernel 已执行。",
+        "把教学用四步解释当作固定、完整的内部 key 顺序。"
+      ],
+      "lab": {
+        "title": "实验 16.2：验证DispatchKey 四层优先级",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证DispatchKey 四层优先级的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "一个 Tensor 的 key set 经 wrapper 处理后，先 redispatch 去掉已处理 key，再匹配 backend key；若每次 redispatch 均排除一层，最多 3 层 wrapper 后到 backend。该过程共经过几次选择？",
+          "answer": "共进行 4 次选择：3 次选择 wrapper，随后第 4 次选择 backend。这里只是给定假设的计数，不代表 PyTorch 固定有 3 层 wrapper；真实路径取决于 key set 与注册。"
+        },
+        {
+          "question": "Autograd wrapper 返回值正确，但设备 kernel 断点未触发。列出两个应验证的因素。",
+          "answer": "检查 wrapper 是否 redispatch 到预期 key，以及该算子的目标 backend kernel 是否已注册；同时检查 autocast/Functionalize 等上下文是否产生额外包装或复合展开，并用目标版本日志确认最终落点。"
+        }
+      ]
+    },
+    {
+      "id": "16.3",
+      "title": "fallback 与「能跑但慢」的六型",
+      "purpose": "用传输字节、时间线与设备路径证据区分六类意外执行路径，避免把正确输出误认为目标 kernel 已命中。",
+      "sections": [
+        {
+          "heading": "识别成功结果背后的执行路径",
+          "paragraphs": [
+            "目标设备缺少专用实现时，调用可能报错、展开为复合算子、命中通用实现，或由上层明确搬到另一设备；这些路径因算子和 backend 而异。不能假定缺少注册时 Dispatcher 会自动且无代价地回退到 CPU。",
+            "六种常见诊断类别是设备 fallback、复合展开、dtype promotion、非连续输入复制、隐式同步/搬运，以及算子过度分解造成的 launch 开销。这是排查分类，不是 PyTorch 对所有后端定义的一套固定 fallback 清单。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c16-overview.svg",
+            "alt": "ATen schema → DispatchKeySet → backend kernel，schema 另连 Fake/meta 与 Autograd 注册分支。 重点看选择到的后端实现；图不展示所有可能的 fallback、拷贝或复合路径。",
+            "caption": "示意路径不穷举 fallback。是否发生复制或 CPU 执行，应由目标输入的 trace 与设备注册证据确认。"
+          },
+          "equations": [
+            {
+              "label": "按区间计算有效字节率",
+              "mathml": "<mrow><msub><mi>R</mi><mi>effective</mi></msub><mo>=</mo><mfrac><mi>D</mi><mi>t</mi></mfrac></mrow>",
+              "explanation": "D 为明确边界内搬运字节、t 为相同区间秒数，结果单位 byte/s；不代表独立测得的链路带宽。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "复制字节的区间率",
+              "given": "假设 trace 中某区间搬运 2 MiB，持续 30 μs；MiB=2²⁰ bytes，计算十进制 GB/s。",
+              "steps": [
+                "字节数为 2×2²⁰=2,097,152 bytes。",
+                "区间率=2,097,152/(30×10⁻⁶)=69,905,066,667 bytes/s。",
+                "约为 69.9 GB/s；这不是链路独立带宽实测。"
+              ],
+              "conclusion": "在给定字节数和 30 μs 区间下，商约为 69.9 GB/s；这是该测量边界的有效字节率，不是对总线带宽或 fallback 因果关系的独立证明。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "识别成功结果背后的执行路径：实践诊断",
+              "paragraphs": [
+                "数值正确不揭示实际路径。对照输入输出 device、stride、dtype，并用 trace 检查拷贝、同步和 kernel；小输入慢先看 launch/host 提交，大输入异常慢再检查搬运、布局和设备实现。Profiler 的 CPU 活动本身不能证明发生 CPU fallback。",
+                "不支持组合要显式报错或按公开契约回退。若发现 CPU 拷贝，确认用户代码是否主动调用 `.cpu()`/`.to()`，并在隔离算子后追踪因果。性能报告要绑定 PyTorch 版本、shape 和同步边界。"
+              ],
+              "commonErrors": [
+                "把正确输出当成命中目标设备 kernel 的证据。",
+                "见到 CPU 活动便断言是 Dispatcher fallback。",
+                "把复制、dtype 与 launch 开销混为单一原因。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "把正确输出当成命中目标设备 kernel 的证据。",
+        "见到 CPU 活动便断言是 Dispatcher fallback。",
+        "把复制、dtype 与 launch 开销混为单一原因。"
+      ],
+      "lab": {
+        "title": "实验 16.3：验证fallback 与「能跑但慢」的六型",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证fallback 与「能跑但慢」的六型的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "算子设备区间为 30 μs，期间搬运 2 MiB。按十进制 GB/s 计算有效字节率是多少？",
+          "answer": "2 MiB=2×2²⁰=2,097,152 bytes；除以 30 μs 得约 69.9 GB/s。该比值将全部字节归于该区间，不是链路的独立带宽测量。"
+        },
+        {
+          "question": "结果正确但 trace 先显示 D2H 再 H2D。指出两项调查。",
+          "answer": "检查调用前后的 Tensor device 和显式搬运代码；再在隔离 trace 中确认拷贝发生位置、字节与同步点，并核对目标设备是否注册该算子。"
+        }
+      ]
+    },
+    {
+      "id": "16.4",
+      "title": "PrivateUse1：第三方后端的唯一门",
+      "purpose": "界定 PrivateUse1 作为共享扩展 key 的能力边界，并据此规划完整第三方设备栈的验收范围。",
+      "sections": [
+        {
+          "heading": "把单一 dispatch key 放回完整后端体系",
+          "paragraphs": [
+            "PrivateUse1 是 PyTorch 留给 out-of-tree backend 的扩展 dispatch key。它让第三方实现可以注册设备算子，但不会自动提供设备发现、Tensor factory、allocator、stream/event、随机数、序列化、autograd、分布式或编译支持。",
+            "后端需协调设备表示、TensorImpl/allocator、设备 guard、stream 生命周期、拷贝与同步、算子覆盖和错误策略。公开辅助 API 与设备命名方式以 PyTorch 2.7 文档为准；不要把内部 C++ 结构当作稳定 ABI。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c16-overview.svg",
+            "alt": "ATen schema → DispatchKeySet → backend kernel，schema 另连 Fake/meta 与 Autograd 注册分支。 重点看 backend 注册位置；图不表示 PrivateUse1 会自动补齐设备运行时能力。",
+            "caption": "PrivateUse1 只表示可注册的共享 dispatch key；allocator、stream、设备发现等能力须单独实现。"
+          },
+          "equations": [
+            {
+              "label": "列表内注册覆盖率",
+              "mathml": "<mrow><mi>C</mi><mo>=</mo><mfrac><msub><mi>n</mi><mi>registered</mi></msub><msub><mi>n</mi><mi>target</mi></msub></mfrac></mrow>",
+              "explanation": "按清单中的算子数量计算；不等于 workload 加权覆盖率或性能覆盖率。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "注册清单数量覆盖率",
+              "given": "某后端目标清单有 12 个算子，其中 9 个注册到对应设备 key；按算子数量计算。",
+              "steps": [
+                "覆盖率=9/12=0.75。",
+                "换算百分比为 0.75×100%=75%。",
+                "调用频率和实际模型覆盖需另行统计。"
+              ],
+              "conclusion": "清单内数量覆盖率为 75%；它没有按调用频率加权，也不能说明未覆盖算子在目标 workload 中是否关键。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "把单一 dispatch key 放回完整后端体系：实践诊断",
+              "paragraphs": [
+                "PrivateUse1 是单个共享槽位，不是每个第三方插件各有一个 key。多个插件不能仅凭不同 Python 包名避免 key 冲突，必须约定互斥或使用协调层。只注册算子并不能证明设备端到端可用。",
+                "先实现最小 Tensor 创建/搬运与少数算子，再验证异步队列、内存生命周期、autograd 和 compile。参考 CPU fallback 可用于功能验证，但需在支持表中标出，不能称为设备原生执行。"
+              ],
+              "commonErrors": [
+                "认为注册 PrivateUse1 kernel 就已实现完整设备支持。",
+                "假设不同包名会隔离同一个 dispatch key。",
+                "将 CPU 参考路径误报为设备原生执行。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "认为注册 PrivateUse1 kernel 就已实现完整设备支持。",
+        "假设不同包名会隔离同一个 dispatch key。",
+        "将 CPU 参考路径误报为设备原生执行。"
+      ],
+      "lab": {
+        "title": "实验 16.4：验证PrivateUse1：第三方后端的唯一门",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证PrivateUse1：第三方后端的唯一门的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "后端清单中 12 个算子有 9 个注册，数量覆盖率是多少？",
+          "answer": "9/12=75%。这只是清单数量比，不代表调用频率加权覆盖或模型性能覆盖。"
+        },
+        {
+          "question": "插件 A、B 都要占 PrivateUse1。不同 Python namespace 能否自动隔离？",
+          "answer": "不能。Python namespace 不会生成新的 dispatch key；双方需要协调注册槽位及共存策略。"
+        }
+      ]
+    },
+    {
+      "id": "16.5",
+      "title": "注册三件套：kernel / meta / autograd",
+      "purpose": "分别验证真实 kernel、fake 元数据和 autograd 公式，并用广播梯度算例检查三者的接口一致性。",
+      "sections": [
+        {
+          "heading": "让数值、元数据与梯度语义彼此对齐",
+          "paragraphs": [
+            "自定义算子要在真实设备执行、FakeTensor 追踪和训练中可用，应分别提供设备 kernel、fake/meta 行为与 autograd 公式。kernel 算数值，fake 实现根据元数据推导输出，autograd 注册定义导数；其中任一项都不会由另外两项自动生成。",
+            "以 y=a·x 为例，若 a 是标量且 L=sum(y)，则 dL/da=sum(x)，dL/dx_i=a。若 a 广播到多个元素，梯度必须沿广播维累加。fake 可推导输出 shape 与 dtype，但不能检查 x 的真实数据值。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c16-overview.svg",
+            "alt": "ATen schema → DispatchKeySet → backend kernel，schema 另连 Fake/meta 与 Autograd 注册分支。 重点看设备 kernel 与 Fake/meta、Autograd 分支的并列职责。",
+            "caption": "三类注册彼此独立；fake 元数据正确不证明数值 kernel 正确，梯度也需单独测试。"
+          },
+          "equations": [
+            {
+              "label": "标量缩放梯度",
+              "mathml": "<mrow><mi>y</mi><mo>=</mo><mi>a</mi><mi>x</mi><mo>,</mo><mspace width=\"0.5em\"/><mfrac><mi>∂L</mi><mi>∂a</mi></mfrac><mo>=</mo><mo>∑</mo><mi>x</mi><mfrac><mi>∂L</mi><mi>∂y</mi></mfrac></mrow>",
+              "explanation": "a 为标量时，对被广播的元素梯度求和；具体 shape 需遵守输入的广播契约。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "标量广播的梯度",
+              "given": "y=a·x，x 有 128 项且每项为 1，a 为标量；L=sum(y)，假设精确实数运算。",
+              "steps": [
+                "dL/da=sum(x_i)=128×1=128。",
+                "每个元素的 dL/dx_i=a。",
+                "若 a=2，则 128 个输入梯度都为 2；broadcast 梯度需沿扩展维求和。"
+              ],
+              "conclusion": "在 x_i=1、128 项且 a=2 的假设下，dL/da=128、每个 dL/dx_i=2；广播规则和这些数值不自动验证设备 kernel 或高阶梯度。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "让数值、元数据与梯度语义彼此对齐：实践诊断",
+              "paragraphs": [
+                "PyTorch 2.7 的 `torch.library` custom_op、register_fake 与 register_autograd 的准确签名须按版本文档使用。fake 不能调用真实 GPU kernel；autograd setup 仅保存 backward 所需状态，需保证输入/输出顺序、alias 和 mutation 语义匹配 schema。",
+                "分层测试 CPU/参考结果、目标 kernel、fake 输出元数据、一阶/高阶梯度以及 compile。复杂 layout、符号维度和返回 view 时要对照真实与 fake 的 stride/alias；不支持的 dtype 或设备应明确失败。"
+              ],
+              "commonErrors": [
+                "只有设备 kernel 就假设编译器能推导 fake 行为。",
+                "认为 register_autograd 自动生成了正确微分。",
+                "只做 eager 前向测试，不测 fake、梯度与 compile。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "只有设备 kernel 就假设编译器能推导 fake 行为。",
+        "认为 register_autograd 自动生成了正确微分。",
+        "只做 eager 前向测试，不测 fake、梯度与 compile。"
+      ],
+      "lab": {
+        "title": "实验 16.5：验证注册三件套：kernel / meta / autograd",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证注册三件套：kernel / meta / autograd的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "y=a·x，x_i=1 共 128 项，L=sum(y)，求 dL/da。",
+          "answer": "dL/da=sum(x_i)=128。shape 元数据可由 fake 推导，数值梯度要用真实输入验证。"
+        },
+        {
+          "question": "算子有 3 个 Tensor 输入，只有第 1、3 项需要梯度。backward 结果应有几项？",
+          "answer": "必须按输入位置返回 3 项；第 2 项可以是 None。"
+        }
+      ]
+    },
+    {
+      "id": "16.6",
+      "title": "六个必踩的坑",
+      "purpose": "把注册、分发、数值、fake、梯度与 compile 故障分层，形成覆盖正常及不支持输入的可复现验收矩阵。",
+      "sections": [
+        {
+          "heading": "用分层验收避免 eager 正常但系统路径失效",
+          "paragraphs": [
+            "常见问题包括 schema alias/mutation 错、backend 注册遗漏、dtype/stride 未覆盖、fake 元数据不匹配、autograd 公式错误和 compile graph break。它们会表现为不同症状，应先区分导入注册、Dispatcher、数值 kernel、fake、梯度、编译和性能阶段。",
+            "故障定位先固定 PyTorch/CUDA/设备版本与小输入，再只改变一个因素。对目标算子同时记录 schema、设备、dtype、stride、requires_grad 和调用模式；避免一边改驱动一边调 kernel 参数，造成根因无法识别。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c16-overview.svg",
+            "alt": "ATen schema → DispatchKeySet → backend kernel，schema 另连 Fake/meta 与 Autograd 注册分支。 重点看一条执行路径需要分别通过 schema、设备实现、元数据和梯度检查。",
+            "caption": "这是验收关系的概览，不代表图中节点之外的版本兼容、错误输入和性能测试可以省略。"
+          },
+          "equations": [
+            {
+              "label": "测试组合数",
+              "mathml": "<mrow><mi>N</mi><mo>=</mo><msub><mi>n</mi><mi>device</mi></msub><msub><mi>n</mi><mi>dtype</mi></msub><msub><mi>n</mi><mi>layout</mi></msub><msub><mi>n</mi><mi>mode</mi></msub></mrow>",
+              "explanation": "笛卡尔组合全测时的用例数量；风险驱动抽样会改变覆盖集合。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "验收矩阵组合数",
+              "given": "测试轴为 2 种设备、3 种 dtype、2 种 stride 类和 2 种运行模式，先按完整笛卡尔积估算。",
+              "steps": [
+                "组合数=2×3×2×2。",
+                "逐步相乘：2×3=6，6×2=12，12×2=24 种。",
+                "风险抽样可减少用例，但应明确缺失覆盖。"
+              ],
+              "conclusion": "完整笛卡尔组合为 24 个；采用风险抽样时须注明未覆盖交互，不能把减少用例数说成完整矩阵测试。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "用分层验收避免 eager 正常但系统路径失效：实践诊断",
+              "paragraphs": [
+                "验收矩阵应涵盖正常、边界、不支持输入，真实数值与梯度，FakeTensor 元数据和 compile；用 trace 证明目标 kernel 实际执行。纯 CPU CI 可验证 schema/参考行为，硬件测试覆盖设备路径。",
+                "版本升级后重跑并重编译扩展。公开 API 按 2.7 文档，内部 Dispatcher 按 v2.7.1 源码核对。若 eager 成功而 fullgraph 失败，先看 compile trace 和 fake/meta，不要先改尚未执行的设备 kernel。"
+              ],
+              "commonErrors": [
+                "把可以 import 当成注册和执行均正确。",
+                "将 fake 路径通过当作真实数值正确。",
+                "忽略不支持输入可能静默 fallback。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "把可以 import 当成注册和执行均正确。",
+        "将 fake 路径通过当作真实数值正确。",
+        "忽略不支持输入可能静默 fallback。"
+      ],
+      "lab": {
+        "title": "实验 16.6：验证六个必踩的坑",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证六个必踩的坑的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "验收矩阵含 2 种设备、3 种 dtype、2 种 stride 类和 2 种执行模式，笛卡尔组合数为多少？",
+          "answer": "2×3×2×2=24 种。可以风险驱动抽样，但需覆盖关键交互并记录未测试组合。"
+        },
+        {
+          "question": "eager 正常但 fullgraph compile 失败，第一步应调查什么？",
+          "answer": "读取 graph-break/compile 报错并最小化复现，检查失败阶段及 fake/meta 注册；设备 kernel 可能尚未执行。"
+        }
+      ]
+    }
+  ],
+  "chapterProject": {
+    "title": "项目：为 ATen 与 Dispatcher 建立可复现验收包",
+    "goal": "交付一个最小算子/工作负载和可重跑验收包，将接口契约、正确性、元数据与运行路径分别验证。",
+    "deliverables": [
+      "定义精确算子语义、版本范围、输入支持表和至少一个明确不支持的条件。",
+      "提供 CPU/参考结果及目标实现；适用时提供 schema、fake/meta 与 autograd 注册。",
+      "提供正常、边界、梯度/compile 或时序/内存测试，并保存原始 trace 或断言输出。",
+      "报告版本、运行命令、shape/dtype/stride、单位、统计边界与局限。"
+    ],
+    "rubric": [
+      [
+        "正确性与单位",
+        "30%",
+        "公式、元数据、数值与边界行为可复算。"
+      ],
+      [
+        "路径证据",
+        "25%",
+        "dispatch、fake/gradient、trace 或内存依据可核验。"
+      ],
+      [
+        "版本与兼容",
+        "20%",
+        "明确 PyTorch/设备版本及支持、不支持组合。"
+      ],
+      [
+        "复现质量",
+        "15%",
+        "干净进程可按命令重跑，原始证据完整。"
+      ],
+      [
+        "结论边界",
+        "10%",
+        "区分假设、实测与未验证事项，不虚报性能。"
+      ]
+    ]
+  },
+  "references": [
+    {
+      "title": "PyTorch 2.7: torch.library",
+      "url": "https://docs.pytorch.org/docs/2.7/library.html",
+      "version": "2.7",
+      "use": "用于核对 2.7 版本 API 或实现细节。"
+    },
+    {
+      "title": "PyTorch v2.7.1 Dispatcher and dispatch key implementation",
+      "url": "https://github.com/pytorch/pytorch/tree/v2.7.1/aten/src/ATen/core",
+      "version": "v2.7.1",
+      "use": "用于核对 v2.7.1 版本 API 或实现细节。"
+    },
+    {
+      "title": "PyTorch v2.7.1 operator schema source",
+      "url": "https://github.com/pytorch/pytorch/blob/v2.7.1/aten/src/ATen/native/native_functions.yaml",
+      "version": "v2.7.1",
+      "use": "用于核对 v2.7.1 版本 API 或实现细节。"
+    },
+    {
+      "title": "PyTorch 2.7: Extending PyTorch",
+      "url": "https://docs.pytorch.org/docs/2.7/notes/extending.html",
+      "version": "2.7",
+      "use": "用于核对 2.7 版本 API 或实现细节。"
+    }
+  ],
+  "editorialNote": "本章为工程教材内容。PyTorch 的公开 API 以标注的 2.7 文档为准，Dispatcher、编译器与运行时的内部细节以 v2.7.1 对应源码为版本锚点；后续版本可能变化。示例数字均为可复算的教学假设，不声称任何设备实测结果。"
+}

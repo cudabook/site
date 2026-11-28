@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" role="img" aria-labelledby="title desc">
+  <title id="title">GPU 驱动与运行时调用路径</title>
+  <desc id="desc">应用通过 Runtime 或 Driver 建立设备上下文，提交到 stream，执行 kernel 和内存操作；event 标记时间线，跨 stream 建立依赖。图中也展示分配池、错误检查点与多进程初始化边界。</desc>
+  <defs>
+    <linearGradient id="bg" x2="0" y2="1"><stop stop-color="#f8fbff"/><stop offset="1" stop-color="#eaf1fa"/></linearGradient>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0 0L10 5 0 10z" fill="#466a91"/></marker>
+    <style>
+      text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;fill:#17324d}.h{font-size:25px;font-weight:700}
+      .label{font-size:18px;font-weight:650}.small{font-size:15px;fill:#50677d}
+      .box{fill:#fff;stroke:#6685a5;stroke-width:2;rx:12}.blue{fill:#dcecff;stroke:#3673ad;stroke-width:2;rx:12}
+      .gold{fill:#fff0d6;stroke:#c58a27;stroke-width:2;rx:12}.red{fill:#ffe6e4;stroke:#bd605a;stroke-width:2;rx:12}
+      .line{stroke:#466a91;stroke-width:3;fill:none;marker-end:url(#arrow)}.thin{stroke:#7290ad;stroke-width:2;fill:none;marker-end:url(#arrow);stroke-dasharray:7 6}
+    </style>
+  </defs>
+  <rect width="1280" height="720" fill="url(#bg)"/>
+  <text x="54" y="52" class="h">从 API 到设备执行：对象生命周期与观测边界</text>
+  <rect x="55" y="100" width="210" height="85" class="blue"/><text x="92" y="136" class="label">应用 / 框架</text><text x="83" y="163" class="small">工作负载与输入</text>
+  <rect x="335" y="80" width="240" height="78" class="box"/><text x="389" y="115" class="label">CUDA Runtime</text><text x="370" y="141" class="small">高层常用接口</text>
+  <rect x="335" y="178" width="240" height="78" class="box"/><text x="390" y="213" class="label">CUDA Driver</text><text x="370" y="239" class="small">显式设备对象管理</text>
+  <path d="M265 130H328M265 154L328 216" class="line"/>
+  <rect x="660" y="116" width="210" height="100" class="gold"/><text x="709" y="153" class="label">Context / Device</text><text x="695" y="182" class="small">资源与执行状态</text>
+  <path d="M575 120L653 151M575 216L653 181" class="line"/>
+  <rect x="960" y="78" width="245" height="76" class="blue"/><text x="1013" y="112" class="label">Stream A</text><text x="986" y="138" class="small">有序提交的工作</text>
+  <rect x="960" y="174" width="245" height="76" class="blue"/><text x="1013" y="208" class="label">Stream B</text><text x="986" y="234" class="small">跨流依赖需显式建立</text>
+  <path d="M870 150L953 116M870 181L953 212" class="line"/>
+  <rect x="970" y="305" width="220" height="76" class="gold"/><text x="1013" y="338" class="label">Event / Wait</text><text x="990" y="365" class="small">生产完成 → 消费可见</text>
+  <path d="M1080 154V298M1080 250V298" class="thin"/>
+  <text x="55" y="315" class="h">GPU 时间线与 host 观测</text>
+  <text x="68" y="363" class="label">Host</text><path d="M150 358H1180" stroke="#718aa3" stroke-width="2"/>
+  <rect x="172" y="337" width="185" height="42" class="box"/><text x="192" y="365" class="small">API 提交 / 准备</text>
+  <rect x="770" y="337" width="210" height="42" class="red"/><text x="795" y="365" class="small">显式等待 / 同步</text>
+  <text x="68" y="427" class="label">Device</text><path d="M150 422H1180" stroke="#718aa3" stroke-width="2"/>
+  <rect x="350" y="399" width="170" height="46" class="blue"/><text x="382" y="429" class="small">Kernel K1</text>
+  <rect x="550" y="399" width="155" height="46" class="gold"/><text x="586" y="429" class="small">Copy</text>
+  <rect x="720" y="399" width="215" height="46" class="blue"/><text x="752" y="429" class="small">Kernel K2</text>
+  <path d="M150 470H1180" stroke="#849bb1" stroke-width="1"/>
+  <text x="168" y="496" class="small">Host wall-clock：包含所选 host 提交与等待范围</text>
+  <text x="648" y="496" class="small">CUDA event：指定 stream 的设备时间线区间</text>
+  <text x="55" y="545" class="h">显存与进程状态</text>
+  <rect x="60" y="570" width="220" height="82" class="box"/><text x="101" y="605" class="label">分配 / 复用池</text><text x="82" y="632" class="small">生命周期和高水位</text>
+  <path d="M280 611H340" class="line"/>
+  <rect x="355" y="570" width="250" height="82" class="blue"/><text x="402" y="605" class="label">异步使用缓冲</text><text x="385" y="632" class="small">依赖完成后方可复用</text>
+  <rect x="660" y="570" width="225" height="82" class="gold"/><text x="704" y="605" class="label">错误检查点</text><text x="690" y="632" class="small">异步错误可能延迟报告</text>
+  <rect x="935" y="570" width="270" height="82" class="box"/><text x="979" y="605" class="label">进程初始化</text><text x="958" y="632" class="small">CUDA 初始化后避免 fork 使用继承状态</text>
+  <path d="M605 611H652" class="thin"/>
+  <text x="55" y="693" class="small">概念示意；具体 API 同步、错误和互操作语义请核对精确 CUDA/框架版本文档。</text>
+</svg>

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 520" role="img" aria-labelledby="title desc">
+  <title id="title">异步提交与 CUDA Event 计时边界</title>
+  <desc id="desc">上方 host 时间线提交 kernel 后先返回，GPU 之后执行；下方同一 stream 中的 start event、kernel、stop event 按序执行，stop event 同步后才能读出设备区间时间。</desc>
+  <defs>
+    <style>
+      text{font-family:Inter,"Segoe UI",sans-serif;fill:#dce7f8}
+      .muted{fill:#9eb0ca;font-size:17px}
+      .label{font-size:20px;font-weight:650}
+      .axis{stroke:#71839e;stroke-width:2}
+      .host{fill:#34435b}
+      .kernel{fill:#145b55;stroke:#35d8b2;stroke-width:2}
+      .event{fill:#241f48;stroke:#a78bfa;stroke-width:2}
+      .sync{fill:#3e2d18;stroke:#fbbf24;stroke-width:2}
+    </style>
+  </defs>
+  <rect width="1280" height="520" rx="26" fill="#0b1220"/>
+  <text x="58" y="60" font-size="28" font-weight="700">异步提交：host 返回 ≠ GPU 工作完成</text>
+  <text x="78" y="144" class="label">Host</text>
+  <path class="axis" d="M190 148H1190"/>
+  <rect class="host" x="260" y="116" width="150" height="56" rx="12"/>
+  <text x="335" y="151" text-anchor="middle" font-size="17">launch API</text>
+  <rect class="host" x="440" y="116" width="92" height="56" rx="12"/>
+  <text x="486" y="151" text-anchor="middle" font-size="16">返回</text>
+  <path d="M486 181V207" stroke="#fbbf24" stroke-width="2" stroke-dasharray="5 6"/>
+  <text x="545" y="197" class="muted">host 可继续做其他工作；此处不能读出设备完成时间</text>
+  <text x="78" y="286" class="label">GPU Stream 0</text>
+  <path class="axis" d="M190 290H1190"/>
+  <rect class="event" x="260" y="258" width="145" height="58" rx="12"/>
+  <text x="332" y="294" text-anchor="middle" font-size="17">start.record()</text>
+  <rect class="kernel" x="430" y="258" width="400" height="58" rx="12"/>
+  <text x="630" y="294" text-anchor="middle" font-size="18">kernel / 同一 stream 中的工作</text>
+  <rect class="event" x="855" y="258" width="140" height="58" rx="12"/>
+  <text x="925" y="294" text-anchor="middle" font-size="17">stop.record()</text>
+  <path class="sync" d="M1020 258H1170V316H1020Z"/>
+  <text x="1095" y="282" text-anchor="middle" font-size="15"><tspan x="1095">同步 stop</tspan><tspan x="1095" dy="20">再读取耗时</tspan></text>
+  <path d="M430 340V370H830V340" fill="none" stroke="#35d8b2" stroke-width="2"/>
+  <text x="630" y="397" text-anchor="middle" fill="#5eead4" font-size="18">Event elapsed time：覆盖二者之间已排序的设备工作</text>
+  <text x="78" y="455" class="muted">若工作在另一 stream，必须显式建立依赖；否则 event 区间可能不包含目标工作。</text>
+</svg>

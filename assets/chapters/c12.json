@@ -1,0 +1,699 @@
+{
+  "schemaVersion": 1,
+  "chapterId": "c12",
+  "title": "MoE 与稀疏结构",
+  "subtitle": "从 token 路由到 dispatch、分组矩阵乘和 combine，逐项核算负载、数据布局与通信边界。",
+  "estimatedStudyHours": 10,
+  "readingGuide": "按一次 MoE layer 的数据流阅读：router 产生 expert 索引和权重，token dispatch 到专家，专家 MLP 执行，再按路由权重 combine。先使用单卡和显式张量复核正确性，再讨论跨卡通信。吞吐结论必须声明 top-k、容量策略、batch/token 数、专家数和模型并行配置。",
+  "outcomes": [
+    "推导 top-k 路由的 token-expert 工作量及负载不均指标。",
+    "明确 dispatch/combine 的数据单位、布局、索引和加权语义。",
+    "理解 ragged expert batch 与 grouped GEMM 的形状和调度约束。",
+    "分析共享专家、融合 epilogue、通信重叠和双缓冲的资源条件。",
+    "设计不依赖多卡的单卡降级实验，区分路由、搬运和计算成本。"
+  ],
+  "prerequisites": [
+    "熟悉矩阵乘、softmax、张量索引和基本 GPU kernel 概念。",
+    "理解 expert 是独立前馈网络，token 可路由到一个或多个专家。",
+    "单卡即可完成核心实验；涉及跨卡的章节使用明确标注的模型假设。"
+  ],
+  "resources": [
+    {
+      "label": "下载：MoE dispatch/combine CPU 语义示例",
+      "path": "assets/chapters/c12/dispatch_combine_reference.py",
+      "description": "检查 token-expert 路由、专家聚合和 gate 加权还原；合成标量专家，不模拟通信或性能。"
+    }
+  ],
+  "roadmap": [
+    ["1 · 路由", "确定 router 输出、top-k 规则与负载分布。"],
+    ["2 · 搬运", "按 token-expert assignment 描述 dispatch 和 combine。"],
+    ["3 · 计算", "处理每个专家不同 token 数的 ragged GEMM。"],
+    ["4 · 重叠", "判断通信、计算和缓冲是否具备真实重叠条件。"],
+    ["5 · 实验", "在单卡隔离路由、复制、专家计算和归并成本。"]
+  ],
+  "notation": [
+    ["T", "本层输入 token 数；不包括 padding assignment，除非明确说明。"],
+    ["E", "专家数；专家是否跨设备需单独注明。"],
+    ["k", "每个 token 选择的专家数，即 top-k。"],
+    ["n_e", "路由至专家 e 的 token assignment 数，满足 Σe n_e=T·k（不含丢弃）。"],
+    ["d, h", "专家 MLP 输入/隐藏宽度；以具体矩阵形状说明乘法方向。"]
+  ],
+  "sections": [
+    {
+      "id": "12.1",
+      "title": "路由数学与负载不均",
+      "purpose": "从路由概率和 top-k assignment 推导每个专家的计算负载，而不是假定平均切分。",
+      "sections": [
+        {
+          "heading": "Router 输出与 assignment 计数",
+          "paragraphs": [
+            "对每个 token，router 产生 E 个专家分数，经 softmax 或指定归一化后选择 top-k。选择规则决定专家索引和路由权重；是否对选中权重重新归一化、是否有 capacity factor、溢出 token 是丢弃还是二次路由，都会改变实际 assignment 数。必须把训练/推理配置和代码路径写明，不能只写“top-2”。",
+            "将 token-expert 对视为 assignment，专家 e 的 n_e 是本批实际被派发的行数，所有未丢弃 assignment 的总和为 T·k。若专家 MLP 两层稠密矩阵分别为 d×h 与 h×d，每 assignment 的常用 FLOP 计数约 4dh；非线性、门控和 bias 另计。实际耗时则取决于各 n_e 的形状效率和实现。"
+          ],
+          "equations": [
+            {
+              "label": "路由总量与负载离散度",
+              "mathml": "<mrow><munderover><mo>∑</mo><mrow><mi>e</mi><mo>=</mo><mn>1</mn></mrow><mi>E</mi></munderover><msub><mi>n</mi><mi>e</mi></msub><mo>=</mo><mi>T</mi><mi>k</mi><mo>,</mo><msub><mi>CV</mi><mi>n</mi></msub><mo>=</mo><mfrac><msub><mi>σ</mi><mi>n</mi></msub><mrow><mi>T</mi><mi>k</mi><mo>/</mo><mi>E</mi></mrow></mfrac></mrow>",
+              "explanation": "CV 以总体标准差除平均 assignment 数定义；若存在丢弃或复制外的额外路由，需调整总量口径。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "top-2 专家分配负载",
+              "given": "T=128 个 token，E=4，k=2；观测 n=[80,64,64,48]，未丢弃。",
+              "steps": [
+                "总 assignment=128×2=256；观测和 80+64+64+48=256，守恒检查通过。",
+                "平均负载为 256/4=64 assignment/专家。",
+                "最大负载是平均值的 80/64=1.25 倍。"
+              ],
+              "conclusion": "同一层的专家计算不会因平均负载为 64 就拥有相同形状；尾部专家可能决定完成时间。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c12-overview.svg",
+            "alt": "token 经 router 选择专家，按专家聚合执行 MLP，再按 token 索引与权重合并。",
+            "caption": "概念数据流；专家容量、溢出处理和设备映射由实际模型定义。"
+          }
+        },
+        {
+          "heading": "负载不均如何进入关键路径",
+          "paragraphs": [
+            "若各专家顺序执行，时间近似为专家时间之和；若并行执行，layer 完成时间至少受最慢专家限制。真实 grouped kernel 可共同调度多个专家，但每个专家的矩阵行数仍不同，过小矩阵会降低 tile 利用率。均衡路由的目标不只是公平，还包括避免过长尾、容量溢出和频繁的小型 GEMM。",
+            "负载均衡辅助损失、capacity 和 token dropping 是模型算法策略，不是纯 kernel 参数。降低 CV 可能增加路由限制或质量代价，必须同时观察模型质量。Profiler 里的总 token/s 不能说明不均衡来源；需导出每专家 n_e 直方图、路由阶段耗时与各专家执行分布。"
+          ],
+          "table": {
+            "caption": "诊断不均衡时区分的现象",
+            "headers": ["观察", "可检验假设", "避免的误读"],
+            "rows": [
+              ["最大/平均 n_e 高", "少数专家负载过重", "总 assignment 数一定超额"],
+              ["很多 n_e 很小", "碎片化、低效小 GEMM", "所有专家 kernel 都算力饱和"],
+              ["丢弃率升高", "capacity 或路由分布不足", "性能改善等价于系统优化"],
+              ["时间尾随最大 n_e", "专家执行成为瓶颈候选", "仅凭相关性断言因果"]
+            ]
+          },
+          "workedExamples": [
+            {
+              "title": "简单并行尾部估计",
+              "given": "四个专家计算时间分别为 3、4、4、5 ms，假设真正并行且无启动/通信成本。",
+              "steps": [
+                "理想并行层耗时下界为 max(3,4,4,5)=5 ms。",
+                "串行执行的总计算时间为 3+4+4+5=16 ms。",
+                "实际 kernel 的调度和资源竞争会使结果偏离两种理想值。"
+              ],
+              "conclusion": "该估算解释最长尾部的作用，不是对任何 grouped GEMM 实现的速度承诺。"
+            }
+          ],
+          "commonErrors": [
+            "以 T/E 代替 top-k 的 T·k/E 平均 assignment。",
+            "将负载均衡损失带来的模型质量变化忽略。",
+            "用平均 token 数隐藏少数专家的最大负载。",
+            "把专家并行理想 max 时间当作真实测量。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "Top-k 专家路由负载分布实验",
+        "goal": "从给定 token-router 输出构造专家负载直方图并计算不均衡诊断量。",
+        "setup": [
+          "准备 CPU 环境并生成固定随机种子的 router 分数。",
+          "预先声明 top-k、权重归一化和 tie-breaking 规则。",
+          "确定 capacity、溢出与重路由策略。"
+        ],
+        "steps": [
+          "生成 T×E router 分数并按固定规则选 top-k。",
+          "计算 n_e、总 assignment、平均值、最大/平均比和 CV。",
+          "改变输入分布或模拟偏置，观察负载尾部变化。",
+          "若设置 capacity，分别统计接收、丢弃和重路由数量。",
+          "导出每专家计数，避免只保留汇总均值。"
+        ],
+        "acceptance": [
+          "无丢弃时 assignment 总数精确等于 T·k。",
+          "计数与手算小例一致。",
+          "负载指标公式与总体/样本标准差口径明确。"
+        ],
+        "limitations": "合成 router 分布不代表真实模型路由；负载统计不能代替质量评估或 kernel 测量。"
+      },
+      "exercises": [
+        {
+          "question": "T=96、top-2，若无 token 丢弃，总 assignment 数是多少？",
+          "answer": "96×2=192 个 token-expert assignment。"
+        },
+        {
+          "question": "E=4 时负载为 [30,30,30,30]，最大/平均比是多少？",
+          "answer": "平均负载为 30，最大值也为 30，因此最大/平均比为 1。"
+        }
+      ]
+    },
+    {
+      "id": "12.2",
+      "title": "dispatch / combine 的数据布局",
+      "purpose": "定义 token-expert assignment 的搬运、索引与加权还原，防止排列和权重错配。",
+      "sections": [
+        {
+          "heading": "Dispatch 的数据与索引",
+          "paragraphs": [
+            "Dispatch 把按 token 排列的激活行重新组织成按 expert 聚合的缓冲区。常见中间信息包括 token id、expert id、路由权重、目的 rank 和目标行 offset；某些实现先计数再扫描 offset，另一些用原子或专用 layout。若每个 token 选择 k 个专家，激活可能按 assignment 复制 k 次，因此数据量至少与 T·k·d·元素字节数同阶，索引和 padding 另计。",
+            "布局契约须明确专家段是否连续、段长度是否固定容量、是否含 padding、assignment 排序是否稳定，以及 token-id 与 gate-weight 如何配对。连续布局利于专家 GEMM，但构造它本身耗时且可能需要额外缓冲。scatter/gather 的读写冲突、原子顺序和对齐都可能影响正确性和性能。"
+          ],
+          "equations": [
+            {
+              "label": "不含索引和填充的激活载荷下界",
+              "mathml": "<mrow><mi>B</mi><mo>=</mo><mi>T</mi><mi>k</mi><mi>d</mi><mi>b</mi></mrow>",
+              "explanation": "b 为每元素字节数；该载荷估计假设每个 assignment 都复制一行，不含输出、索引、权重、padding 与临时副本。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "dispatch 激活载荷估算",
+              "given": "T=100、k=2、d=64、激活 FP16 每元素 2 bytes，忽略索引与填充。",
+              "steps": [
+                "assignment 数为 100×2=200。",
+                "每 assignment 激活行占 64×2=128 bytes。",
+                "总激活载荷为 200×128=25,600 bytes。"
+              ],
+              "conclusion": "这是逻辑载荷，不等于实际总线传输或缓冲区 footprint；索引、padding 和多阶段复制需另计。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c12-overview.svg",
+            "alt": "Dispatch 将 token 行按专家重排并保留 token 索引和 gate 权重，专家输出按索引组合。",
+            "caption": "本地逻辑数据流；多卡时还需标注发送与接收 rank。"
+          }
+        },
+        {
+          "heading": "Combine 的逆映射与加权",
+          "paragraphs": [
+            "专家计算结束后，combine 使用保存的 token id 和 gate weight 把每个 assignment 输出加回原 token。若 top-k 专家结果按权重加权求和，则每个 token 的输出为其 k 个专家输出的加权和；权重是否归一化已由 router 契约决定。把结果写入错误 token、丢失一个 assignment 或重复累加，可能产生形状正确但语义错误的输出。",
+            "正向/反向测试应验证索引映射、重复 token、同专家多行、空专家段和 capacity padding。并行 combine 常用原子累加或局部归约；浮点加法顺序变化会带来可容忍的数值差异。若目标是逐位复现，必须固定并行顺序；一般则用合理误差检查并单独验证权重映射。"
+          ],
+          "equations": [
+            {
+              "label": "Top-k 加权合并",
+              "mathml": "<mrow><msub><mi>y</mi><mi>t</mi></msub><mo>=</mo><munderover><mo>∑</mo><mrow><mi>j</mi><mo>=</mo><mn>1</mn></mrow><mi>k</mi></munderover><msub><mi>g</mi><mrow><mi>t</mi><mi>j</mi></mrow></msub><msub><mi>f</mi><mrow><mi>e</mi><mi>t</mi><mi>j</mi></mrow></msub><mo>(</mo><msub><mi>x</mi><mi>t</mi></msub><mo>)</mo></mrow>",
+              "explanation": "假设每个 assignment 输出都可映射回 token t；是否 Σj g_tj=1 取决于路由定义。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "两专家加权 combine",
+              "given": "单 token 的两个专家输出为 [2,0] 和 [0,4]，对应权重 0.75、0.25。",
+              "steps": [
+                "第一专家贡献为 0.75×[2,0]=[1.5,0]。",
+                "第二专家贡献为 0.25×[0,4]=[0,1]。",
+                "逐元素相加得到 y=[1.5,1]。"
+              ],
+              "conclusion": "权重和为 1 只在本例假设成立；combine 不应擅自再次归一化。"
+            }
+          ],
+          "table": {
+            "caption": "dispatch/combine 的正确性检查",
+            "headers": ["不变量", "检查方式", "问题线索"],
+            "rows": [
+              ["assignment 守恒", "输入路由数与接收数对账", "丢弃或重复"],
+              ["token 索引", "用唯一标记激活验证逆映射", "串行错位"],
+              ["gate 权重", "单 token 手算加权输出", "权重与结果错配"],
+              ["padding 屏蔽", "空段和容量尾部置哨兵", "无效行污染输出"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "Dispatch 与 combine 索引往返验证",
+        "goal": "实现 CPU reference dispatch/combine，使用 token id 和权重验证路由往返。",
+        "setup": [
+          "准备小整数激活矩阵和固定 top-k 路由索引。",
+          "为每个 token-expert assignment 显式指定 gate weight。",
+          "将实现限定为语义参考，不作为性能实现。"
+        ],
+        "steps": [
+          "构造 3 个 token、2 个专家的手工路由表。",
+          "将激活复制并按专家聚合，保存 token id 与权重。",
+          "对专家缓冲执行可识别的变换。",
+          "按 token id 和 gate 权重做 combine。",
+          "添加空专家段、重复专家和 padding 哨兵用例。"
+        ],
+        "acceptance": [
+          "assignment 数与路由表完全一致。",
+          "手算 combine 与程序结果相符。",
+          "padding 行不会进入有效 token 输出。"
+        ],
+        "limitations": "CPU reference 未覆盖并发竞态、GPU 原子顺序、通信或真实模型的容量策略。"
+      },
+      "exercises": [
+        {
+          "question": "T=50、k=2、d=128，FP16 激活每元素 2 bytes，忽略附加数据，dispatch 复制载荷是多少？",
+          "answer": "50×2×128×2=25,600 bytes。"
+        },
+        {
+          "question": "权重 0.4 和 0.6 对应输出 5 与 2，combine 结果是多少？",
+          "answer": "0.4×5+0.6×2=2+1.2=3.2。"
+        }
+      ]
+    },
+    {
+      "id": "12.3",
+      "title": "grouped GEMM 与 ragged tensor",
+      "purpose": "解释每个专家具有不同 M 维 token 数时的矩阵计算和 grouped 调度。",
+      "sections": [
+        {
+          "heading": "Ragged 专家矩阵",
+          "paragraphs": [
+            "专家 e 的输入通常为 X_e∈R^(n_e×d)，权重矩阵形状由具体线性层定义。因为 n_e 随 router 变化，所有专家并不天然组成一个规则大批次；padding 到固定容量简化部分 kernel，但会执行无效行并增加显存。Ragged 表示保留真实长度，减少无效工作，却需要 offsets、长度表或专家指针参与调度。",
+            "Grouped GEMM 把多个独立 GEMM 的描述符交给一个调度过程，目标是减少重复 launch 和改善小矩阵利用率。它不会自动消除负载不均：大专家矩阵占用更多 tile，小专家可能不足以填满设备。权重是否常驻、矩阵乘方向、不同专家 dtype/shape 是否允许同一组调用，都依具体库和 kernel 接口。"
+          ],
+          "equations": [
+            {
+              "label": "专家前馈两层 GEMM 工作量近似",
+              "mathml": "<mrow><msub><mi>F</mi><mi>e</mi></msub><mo>≈</mo><mn>4</mn><msub><mi>n</mi><mi>e</mi></msub><mi>d</mi><mi>h</mi></mrow>",
+              "explanation": "假设两层分别执行 d→h 与 h→d 稠密乘法，每乘加计 2 FLOPs；不含激活、门控、bias 和稀疏跳过。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "Ragged 两专家 GEMM 工作量",
+              "given": "两个专家 n=[32,96]，d=64、h=128，按两层稠密 MLP 近似计数。",
+              "steps": [
+                "专家 1：4×32×64×128=1,048,576 FLOPs。",
+                "专家 2：4×96×64×128=3,145,728 FLOPs。",
+                "合计 4,194,304 FLOPs；专家 2 占总量 75%。"
+              ],
+              "conclusion": "总 FLOPs 不体现小矩阵 tile 利用率、launch 和访存；必须同时测分布与时延。"
+            }
+          ]
+        },
+        {
+          "heading": "分组调度与尾部利用率",
+          "paragraphs": [
+            "Grouped kernel 可将工作映射到多个专家的 tile 队列，常见挑战包括描述符加载、专家边界、每个 GEMM 的不同 M、weight pointer 和输出 offset。调度器须确保各 expert tile 只写其输出区域。若专家 M 很小，固定 tile 会产生边缘掩码；若负载集中，调度公平和长任务尾部影响更明显。",
+            "比较 grouped GEMM 与逐专家 GEMM 时，至少保持 dtype、数学定义、layout、权重驻留和计时范围一致。一次 grouped launch 可能降低 launch 开销，却增加调度复杂度；实测提升需要在代表性的 n_e 分布上复现。不要只用均匀 n_e 合成输入，因为实际路由可能是长尾。"
+          ],
+          "table": {
+            "caption": "规则化策略的取舍",
+            "headers": ["方案", "简化点", "代价或风险"],
+            "rows": [
+              ["固定容量 padding", "统一矩阵形状", "无效行计算与存储"],
+              ["ragged offsets", "只处理有效 token", "边界描述与动态调度"],
+              ["逐专家 GEMM", "调用简单、易诊断", "小 kernel launch 数量多"],
+              ["grouped GEMM", "集中调度多个矩阵", "接口约束、长尾和调度复杂度"]
+            ]
+          },
+          "workedExamples": [
+            {
+              "title": "容量 padding 的无效行比例",
+              "given": "两个专家实际 n=[30,50]，固定 capacity=64，每专家都分配 64 行。",
+              "steps": [
+                "实际有效行总数为 30+50=80。",
+                "分配行数为 2×64=128。",
+                "无效行比例为 (128−80)/128=37.5%。"
+              ],
+              "conclusion": "这是行数比率，不等价于实际时间损失；硬件 tile 和掩码实现会影响执行代价。"
+            }
+          ],
+          "commonErrors": [
+            "把 ragged expert batch 当作普通等长 batch。",
+            "用 FLOPs 份额直接推断各专家时延份额。",
+            "认为 grouped 调度必然比逐专家调用快。",
+            "忽略 padding 行可能改变容量和内存开销。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "Ragged 专家矩阵与 Grouped GEMM 对照",
+        "goal": "比较逐专家参考 GEMM、padding 方案和 ragged grouped 方案的工作量与正确性。",
+        "setup": [
+          "先准备 CPU/PyTorch 逐专家参考实现和不同 n_e 的输入。",
+          "固定 dtype、权重、专家矩阵形状及 padding 规则。",
+          "可用 GPU 时记录设备并统一 warmup 与计时边界。"
+        ],
+        "steps": [
+          "构造不同 n_e 的专家输入与独立权重。",
+          "计算逐专家参考输出并保存。",
+          "实现或调用可用的 padding/grouped 路径，并屏蔽无效行。",
+          "比较输出误差、有效行比例和中间缓冲大小。",
+          "若测时，分别记录 launch 与完整 layer 范围，不外推到其他分布。"
+        ],
+        "acceptance": [
+          "所有专家输出与参考一致，且未污染 padding。",
+          "统计每个专家的真实 n_e，而非仅报告均值。",
+          "性能数据注明库版本、设备和输入分布。"
+        ],
+        "limitations": "小矩阵测试对设备占用和调度不具代表性；未提供实测时不作速度结论。"
+      },
+      "exercises": [
+        {
+          "question": "专家 n=16、d=32、h=64，两层稠密 MLP 的近似 FLOPs 为多少？",
+          "answer": "4×16×32×64=131,072 FLOPs，不含激活和其他操作。"
+        },
+        {
+          "question": "实际专家行数 [20,44]，容量为 48，分配总行数和有效占比是多少？",
+          "answer": "分配 2×48=96 行；有效 64 行；有效占比 64/96=2/3≈66.7%。"
+        }
+      ]
+    },
+    {
+      "id": "12.4",
+      "title": "共享专家与融合 epilogue",
+      "purpose": "分析共享专家与路由专家的执行关系，以及将门控、残差等后处理合并的边界。",
+      "sections": [
+        {
+          "heading": "共享专家的数据与计算语义",
+          "paragraphs": [
+            "共享专家通常对每个 token 都执行，而稀疏专家仅处理路由 assignment；因此共享分支的 FLOPs 随 T 线性增长，稀疏分支随 T·k 增长但依赖分布。共享分支可能补足稀疏专家容量，也可能成为新的稠密计算和显存带宽负担。模型中的共享输出如何与路由专家输出合并，应按模型定义而非实现猜测。",
+            "若 shared expert 与 routed expert 并行执行，总时延由关键路径和资源竞争决定。两支同时跑可能争用矩阵单元、HBM、L2 和调度槽位；逻辑上并行不保证物理重叠有效。先用时间线测量并验证并发，再讨论融合或分区资源。还要确认两个分支是否使用相同精度及相同权重驻留策略。"
+          ],
+          "equations": [
+            {
+              "label": "共享与路由分支计算量示意",
+              "mathml": "<mrow><msub><mi>F</mi><mi>total</mi></msub><mo>≈</mo><msub><mi>F</mi><mi>shared</mi></msub><mo>+</mo><munderover><mo>∑</mo><mrow><mi>e</mi><mo>=</mo><mn>1</mn></mrow><mi>E</mi></munderover><msub><mi>F</mi><mi>e</mi></msub></mrow>",
+              "explanation": "假设两分支均实际执行且不共享可消除的中间运算；并行执行时该和是工作量，不是时延。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "共享分支占比",
+              "given": "一个批次 shared branch 为 2 GFLOPs，所有 routed experts 合计 6 GFLOPs。",
+              "steps": [
+                "总工作量为 2+6=8 GFLOPs。",
+                "共享分支占 2/8=25%。",
+                "即便并行，时延也不能简单按 25% 份额推断。"
+              ],
+              "conclusion": "该比例按数学工作量计算；真实瓶颈需要设备计数与关键路径测量。"
+            }
+          ]
+        },
+        {
+          "heading": "Epilogue 融合的边界",
+          "paragraphs": [
+            "Epilogue 可将 GEMM 输出后的 bias、激活、路由权重乘法、残差或格式转换合并到写回阶段，从而减少独立 kernel launch 与中间张量读写。融合条件取决于数据依赖和输出布局；需要跨 token combine 的归约、跨专家数据重排或全局归一化通常不能仅靠局部 epilogue 完成。",
+            "融合也会增加寄存器使用和代码路径复杂度，并可能使低占用或边缘 tile 更慢。误差语义也必须保持：低精度输出转换发生在激活前还是后，权重乘法在哪个精度执行，都会影响结果。比较融合前后需同时通过数值测试，并测完整 layer，不以减少 kernel 数量作为性能证明。"
+          ],
+          "table": {
+            "caption": "可能融合的操作与边界",
+            "headers": ["操作", "常见融合机会", "需检查"],
+            "rows": [
+              ["bias/逐元素激活", "矩阵输出后局部计算", "精度和寄存器压力"],
+              ["gate weight 乘法", "assignment 输出局部缩放", "权重索引与舍入顺序"],
+              ["跨 token combine", "通常涉及全局映射/归约", "跨 CTA 写冲突和通信"],
+              ["残差与格式转换", "输出落地前处理", "布局、量化尺度和 alias"]
+            ]
+          },
+          "workedExamples": [
+            {
+              "title": "中间张量的逻辑流量",
+              "given": "输出有 1,000 行、每行 256 个 FP16 元素；独立 epilogue 写一次中间张量、下一 kernel 再读一次。",
+              "steps": [
+                "中间张量大小为 1000×256×2=512,000 bytes。",
+                "额外写和读合计至少 1,024,000 bytes 逻辑流量。",
+                "融合可能消除这次物化，但最终输出写入仍然存在。"
+              ],
+              "conclusion": "物理显存流量取决于缓存和实际实现；此处仅计算逻辑读写。"
+            }
+          ],
+          "commonErrors": [
+            "把共享专家分支当成稀疏执行。",
+            "把工作量比例当作延迟比例。",
+            "将 kernel 数减少等同于更快。",
+            "融合后未重新验证舍入、gate 权重和 combine 语义。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "共享专家与融合 Epilogue 实验",
+        "goal": "拆分并对照 shared/routed 分支和一项局部 epilogue 融合的数值与时间边界。",
+        "setup": [
+          "准备同一组 token、shared 权重和 routed 专家权重。",
+          "实现可复核的分支分开执行参考路径。",
+          "GPU 测量仅在可用时执行并记录设备和计时范围。"
+        ],
+        "steps": [
+          "分别记录两分支的输入形状和运算工作量。",
+          "构造分开执行的正确性参考输出。",
+          "实现或调用局部 bias/激活/gate epilogue 路径。",
+          "逐元素比较融合和非融合输出，并注明转换 dtype。",
+          "测量分支时间线与 layer 总时间，观察并发争用。"
+        ],
+        "acceptance": [
+          "shared branch 覆盖所有输入 token 的语义明确。",
+          "融合结果通过预设数值容差。",
+          "时延报告区分单 kernel 与 layer 边界。"
+        ],
+        "limitations": "简化层不能预测生产模型的调度和缓存行为；融合效果依赖具体设备和形状。"
+      },
+      "exercises": [
+        {
+          "question": "shared 分支 5 GFLOPs，routed 分支 15 GFLOPs，shared 占总工作量多少？",
+          "answer": "总量 20 GFLOPs，占比 5/20=25%。这不是时延占比。"
+        },
+        {
+          "question": "有 512×128 个 FP16 中间值，单独 materialize 时至少产生多少写+读逻辑字节？",
+          "answer": "张量大小 512×128×2=131,072 bytes；一次写和一次读合计 262,144 bytes。"
+        }
+      ]
+    },
+    {
+      "id": "12.5",
+      "title": "通信-计算重叠：资源分区与双 buffer ring",
+      "purpose": "辨别 MoE pipeline 中可重叠的工作与实际资源冲突，避免从异步调用推断性能重叠。",
+      "sections": [
+        {
+          "heading": "重叠的依赖和资源条件",
+          "paragraphs": [
+            "要让 dispatch 通信与专家 GEMM 重叠，数据必须分块到达且计算不依赖尚未接收的块；执行队列、事件依赖和缓冲生命周期也必须正确。若先等所有通信完成再启动 GEMM，即使 API 是异步也没有流水化。跨设备通信还需按实际 collective/point-to-point 实现和网络拓扑确认进度条件。",
+            "重叠并非免费：通信和 GEMM 可能同时争用 HBM、L2、SM 发射资源、copy engine 或网络注入带宽。分区或优先级能改变资源分配，但可能降低单项峰值。应比较无重叠、理想重叠模型和实测时间线，不能仅将两个独立时间取最大值作为实测值。"
+          ],
+          "equations": [
+            {
+              "label": "理想完全重叠时间下界",
+              "mathml": "<mrow><msub><mi>T</mi><mi>ideal</mi></msub><mo>=</mo><mi>max</mi><mo>(</mo><msub><mi>T</mi><mi>comm</mi></msub><mo>,</mo><msub><mi>T</mi><mi>comp</mi></msub><mo>)</mo></mrow>",
+              "explanation": "要求无流水启动/排空开销、无资源争用且依赖允许完全重叠；通常只是理想下界。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "理想重叠上界计算",
+              "given": "通信独立测得 8 ms，计算独立测得 10 ms；假设可完全重叠且无干扰。",
+              "steps": [
+                "串行总时间为 8+10=18 ms。",
+                "理想完全重叠时间为 max(8,10)=10 ms。",
+                "真实时间位于何处需由流水依赖、分块与争用实测决定。"
+              ],
+              "conclusion": "10 ms 仅是此理想假设下的下界，不代表任何真实双缓冲实现。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c12-overview.svg",
+            "alt": "两个缓冲区交替承接 dispatch 和 expert compute，并标出首块启动与末块排空。",
+            "caption": "双缓冲概念时序；未表示特定 API 的异步保证。"
+          }
+        },
+        {
+          "heading": "双缓冲 ring 的生命周期",
+          "paragraphs": [
+            "双缓冲将数据块 i 写入 buffer[i mod 2]，同时尝试计算已就绪的另一块。每个缓冲必须有明确的生产完成事件、消费完成事件和重用条件；生产者不能覆盖尚未消费的数据。块大小影响并发粒度：块过小会增加握手和调度开销，过大则推迟首块计算并增加临时存储。",
+            "正确的测量要在时间线上看到通信块完成与计算块执行确实交叠，并验证输出与串行参考一致。若通信依赖整层 AllToAll 才结束，按块启动计算可能不符合通信库或算法语义。确认库公开的协议能力后再设计 overlap，不要假设 NCCL 或其他后端提供未文档化的分块保证。"
+          ],
+          "table": {
+            "caption": "双缓冲诊断",
+            "headers": ["症状", "可能原因", "验证"],
+            "rows": [
+              ["无重叠区间", "隐藏同步或依赖未拆分", "检查事件与时间线"],
+              ["吞吐波动", "块大小、资源竞争", "扫描块长并重复测量"],
+              ["输出偶发错误", "缓冲过早复用", "加入事件/哨兵和串行对照"],
+              ["通信变慢", "共享带宽或优先级冲突", "分别及并发测通信性能"]
+            ]
+          },
+          "workedExamples": [
+            {
+              "title": "双缓冲的最小事件约束",
+              "given": "块 0 在 buffer 0，块 1 在 buffer 1；消费块 0 用时 4 ms，生产下一块用时 3 ms。",
+              "steps": [
+                "块 0 消费与块 1 生产在不同缓冲上可并行的前提下耗时 max(4,3)=4 ms。",
+                "生产者要写入 buffer 0 前必须等待块 0 消费完成。",
+                "若没有该等待，buffer 0 可能在消费期间被覆写。"
+              ],
+              "conclusion": "该事件约束证明安全性条件；实际重叠还需执行队列和资源能力支持。"
+            }
+          ],
+          "commonErrors": [
+            "将异步提交当作实际重叠。",
+            "忽略 buffer 重用前的消费完成信号。",
+            "用两个独立计时的最大值冒充并发测量。",
+            "假定通信库支持任意分块或特定进度行为。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "双缓冲通信计算流水安全性实验",
+        "goal": "建立带生产/消费事件的双缓冲模拟或可用设备实验，验证无数据覆写并观察时间线。",
+        "setup": [
+          "先实现 CPU 时序模型或单卡分块流水。",
+          "为两个 buffer 定义生产完成、消费完成和复用事件。",
+          "跨设备时记录通信库、rank 映射和模型并行配置。"
+        ],
+        "steps": [
+          "定义块数、缓冲编号及生产/消费依赖。",
+          "先执行串行基线并保存输出。",
+          "使用两个缓冲并添加显式完成事件或等价同步。",
+          "在压力下检查缓冲哨兵和输出一致性。",
+          "用时间线确认重叠区域，并报告独立与并发时间。"
+        ],
+        "acceptance": [
+          "缓冲生命周期没有生产覆盖未消费块。",
+          "流水输出与串行基线在约定误差内一致。",
+          "结论区分模型下界、时间线观察和实测时延。"
+        ],
+        "limitations": "模拟不验证驱动或通信库行为；单卡实验不能证明跨节点重叠能力。"
+      },
+      "exercises": [
+        {
+          "question": "通信 6 ms、计算 9 ms，理想完全重叠下界是多少？",
+          "answer": "max(6,9)=9 ms；实际时间还受启动、排空、依赖和争用影响。"
+        },
+        {
+          "question": "缓冲区 1 的消费尚未完成，生产者要写下一轮数据到该缓冲，应如何处理？",
+          "answer": "等待该缓冲对应的消费完成事件或依赖，再复用；否则可能覆写仍被计算读取的数据。"
+        }
+      ]
+    },
+    {
+      "id": "12.6",
+      "title": "单卡降级实验设计",
+      "purpose": "在不具备多卡系统时，用单卡隔离路由、搬运、专家计算和合并，并明确外推限制。",
+      "sections": [
+        {
+          "heading": "单卡可验证的部分",
+          "paragraphs": [
+            "单卡实验可以完整验证路由索引、专家分桶、ragged GEMM、combine 和局部融合。它也可测量单卡内复制/重排的 kernel 成本，以及不同 n_e 分布对专家 GEMM 的影响。不能据此测出跨卡 AllToAll、网络拥塞、rank skew 或 scale-out 拓扑的时间。",
+            "把单卡分阶段计时：router、计数/offset、dispatch、专家计算、combine。先固定总 assignment 数，再改变其分布；再固定分布改变 token 数和 hidden width。保存每阶段形状、字节估计和输出校验，避免仅凭整个 layer 的总时间猜瓶颈。"
+          ],
+          "equations": [
+            {
+              "label": "阶段时间分解",
+              "mathml": "<mrow><msub><mi>T</mi><mi>layer</mi></msub><mo>=</mo><msub><mi>T</mi><mi>route</mi></msub><mo>+</mo><msub><mi>T</mi><mi>dispatch</mi></msub><mo>+</mo><msub><mi>T</mi><mi>expert</mi></msub><mo>+</mo><msub><mi>T</mi><mi>combine</mi></msub><mo>+</mo><msub><mi>T</mi><mi>sync</mi></msub></mrow>",
+              "explanation": "适用于串行测量边界；有重叠时不能简单相加，应从时间线识别关键路径。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "单卡 MoE 分段总时延",
+              "given": "串行测得 route=2 ms、dispatch=3 ms、expert=8 ms、combine=2 ms、同步=1 ms。",
+              "steps": [
+                "串行合计为 2+3+8+2+1=16 ms。",
+                "expert 占比为 8/16=50%。",
+                "若优化 expert 减半，理想新总时延为 12 ms，整体加速比为 16/12≈1.33。"
+              ],
+              "conclusion": "该算例使用串行时间分解；并行执行应以完整时间线测量，不能直接使用相加模型。"
+            }
+          ]
+        },
+        {
+          "heading": "实验控制和外推边界",
+          "paragraphs": [
+            "正确的对照需要固定 dtype、模型权重、输入分布、router 输出、capacity 和设备状态；warmup、同步、计时事件及重复样本方法须统一。路由和 dispatch 对小 batch 可能受 launch 开销主导，因此应同时覆盖小规模和目标规模，但不把微基准直接外推为线上性能。",
+            "实验报告把设备实测、CPU 语义模拟和纸面估算分列。若目标是理解多卡通信，可计算字节数和潜在 peer 数，但带宽、collective 算法、拓扑、同步和 rank 不均只能在真实集群测量。外推须作为假设而非结果，尤其不能以单卡复制时间代替 AllToAll 时间。"
+          ],
+          "table": {
+            "caption": "单卡实验能回答什么",
+            "headers": ["问题", "单卡可证据", "仍未知"],
+            "rows": [
+              ["路由正确性", "索引、权重、总 assignment", "跨 rank 映射错误"],
+              ["专家形状", "各 n_e GEMM 成本", "rank 间同步尾部"],
+              ["本地重排", "本机 dispatch/combine kernel", "网络注入与拓扑"],
+              ["融合收益", "本机完整 layer 时间", "多卡重叠和拥塞"]
+            ]
+          },
+          "workedExamples": [
+            {
+              "title": "分离实测和通信估算",
+              "given": "假设一个 rank 要发送 64 MiB 数据；只为估算示例，假设有效链路带宽为 16 GiB/s，忽略延迟、协议与争用。",
+              "steps": [
+                "64 MiB=0.0625 GiB。",
+                "理想传输时间约为 0.0625/16 s=0.00390625 s。",
+                "即约 3.91 ms 的带宽项下界，不包含启动和 collective 开销。"
+              ],
+              "conclusion": "带宽是题设假设而非实测值；该计算绝不能充当单卡或真实多卡 benchmark。"
+            }
+          ],
+          "commonErrors": [
+            "把单卡实验描述成 EP 通信实测。",
+            "比较不同路由分布的时延却不报告 n_e。",
+            "未同步 GPU 就计时异步工作。",
+            "用理论带宽除字节数宣称实际通信时延。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "单卡 MoE 分阶段剖析",
+        "goal": "设计并执行一份单卡 MoE 阶段剖析，明确可外推与不可外推的结论。",
+        "setup": [
+          "准备 PyTorch 或 CPU reference、固定路由和专家权重。",
+          "若使用 GPU，准备正确的同步/事件计时方法。",
+          "记录设备信息，并将单卡结果与跨卡未知项分开。"
+        ],
+        "steps": [
+          "固定输入、router assignment、专家权重和 dtype。",
+          "记录每专家 n_e 和 dispatch 的逻辑字节估算。",
+          "分别计量 route、dispatch、expert、combine 和完整 layer。",
+          "改变 n_e 分布但保持总 assignment 数，测试负载长尾影响。",
+          "写出多卡通信部分仍未知的变量与所需后续设备。"
+        ],
+        "acceptance": [
+          "阶段输出与参考一致且路由数量守恒。",
+          "时间统计方法、warmup 和同步方式明确。",
+          "所有单卡结论没有伪装成跨卡通信数据。"
+        ],
+        "limitations": "单卡无法验证远端 dispatch、collective 算法、跨节点拓扑和生产级服务 SLO。"
+      },
+      "exercises": [
+        {
+          "question": "各阶段串行时间为 1、2、5、2 ms，总时间和 expert 占比是多少？",
+          "answer": "总时间 10 ms；expert 占 5/10=50%。"
+        },
+        {
+          "question": "某 rank 发 32 MiB，假设有效带宽 8 GiB/s，忽略其他成本，带宽项时间是多少？",
+          "answer": "32 MiB=0.03125 GiB；0.03125/8 s=0.00390625 s，约 3.91 ms。此为理想估算而非实测。"
+        }
+      ]
+    }
+  ],
+  "chapterProject": {
+    "title": "综合项目：MoE dispatch/combine 与专家负载报告",
+    "deliverables": [
+      "top-k、capacity、丢弃/重路由、gate weight 和模型并行假设。",
+      "assignment 守恒证明、每专家负载分布、最大/平均比和 CV。",
+      "dispatch/combine layout、token id、权重映射和字节量口径。",
+      "ragged/grouped GEMM 的形状、正确性、阶段计时和资源条件。",
+      "单卡已实测结果与多卡通信未知项分栏陈述。"
+    ],
+    "rubric": [
+      ["路由与负载", "25%", "数量守恒，分布与长尾透明。"],
+      ["数据语义", "25%", "dispatch/combine 索引和权重可复核。"],
+      ["实验质量", "25%", "计时边界、设备、形状和正确性完整。"],
+      ["系统推理", "15%", "不把异步或 grouped 直接等同于重叠/加速。"],
+      ["结论边界", "10%", "单卡结论不越界外推至集群。"]
+    ]
+  },
+  "references": [
+    {
+      "title": "Fedus, Zoph, Shazeer, Switch Transformers",
+      "url": "https://arxiv.org/abs/2101.03961",
+      "use": "稀疏专家路由、负载均衡与容量策略的研究背景。"
+    },
+    {
+      "title": "Shazeer et al., Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer",
+      "url": "https://arxiv.org/abs/1701.06538",
+      "use": "稀疏门控 MoE 的早期方法与路由背景。"
+    },
+    {
+      "title": "DeepSpeed-MoE: Advancing Mixture-of-Experts Inference and Training",
+      "url": "https://arxiv.org/abs/2201.05596",
+      "use": "MoE 系统、专家并行和推理优化研究背景。"
+    },
+    {
+      "title": "NVIDIA Transformer Engine Documentation",
+      "url": "https://docs.nvidia.com/deeplearning/transformer-engine/user-guide/",
+      "use": "混合精度组件参考；具体 MoE 算子能力需核对版本文档。"
+    }
+  ],
+  "editorialNote": "算例都在给定形状和假设下可复算。MoE 路由、容量、grouped GEMM 与通信行为随模型和软件版本变化；章节没有提供虚构的 GPU 或集群 benchmark。"
+}

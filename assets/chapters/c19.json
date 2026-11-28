@@ -1,0 +1,984 @@
+{
+  "schemaVersion": 1,
+  "chapterId": "c19",
+  "title": "torch.compile 与 Inductor",
+  "subtitle": "沿 Dynamo、AOTAutograd、functionalization 与 Inductor 的边界追踪图捕获、变换和生成代码。",
+  "estimatedStudyHours": 8,
+  "readingGuide": "建议用固定小程序逐层增加动态 shape、原地操作、自定义算子和分布式布局。每次查看 graph-break/recompile 日志与生成落点，区分“被捕获”“被变换”与“被优化”。本章引用 PyTorch 2.7 版本化文档；编译器内部 pass、Triton 生成策略和 DTensor/FSDP2 接口会随版本变化，必须在目标版本验证。",
+  "outcomes": [
+    "解释 TorchDynamo 捕获 Python 程序片段、guard 与 graph break 的关系。",
+    "说明 AOTAutograd 对前向/反向图的捕获，以及 functionalization 对可变操作的处理边界。",
+    "理解 Inductor/Triton 代码生成是由图、目标和启发式共同决定，而非固定逐算子翻译。",
+    "用正确基线比较 compile 与 eager/手写实现，并从编译时间、recompile 与 steady state 中分离收益。",
+    "注册能参与 compile 的自定义算子并给出 fake 与 autograd 语义，避免把 graph break 误认为后端 kernel 问题。",
+    "从 DTensor/FSDP2 视角分析局部张量算子、布局/通信与 profiler 时间线。"
+  ],
+  "prerequisites": [
+    "会使用 Python PyTorch 模型和 autograd。",
+    "了解算子 schema、FakeTensor、自定义算子与 Dispatcher；建议先读 c16–c17。",
+    "理解 GPU kernel launch、Triton 基本概念和 profiler 时间线。"
+  ],
+  "roadmap": [
+    [
+      "1 · 捕获",
+      "Dynamo 建图并用 guards 判断图的适用条件。"
+    ],
+    [
+      "2 · 边界",
+      "定位 graph break 与 recompile，而非盲目关闭检查。"
+    ],
+    [
+      "3 · 变换",
+      "理解 AOTAutograd、functionalization 与保存策略。"
+    ],
+    [
+      "4 · 生成",
+      "检查 Inductor 的融合、布局和实际执行落点。"
+    ],
+    [
+      "5 · 扩展",
+      "验证 custom op、DTensor/FSDP2 与通信布局。"
+    ],
+    [
+      "6 · 归因",
+      "用 Profiler 对齐编译阶段、host 与设备时间线。"
+    ]
+  ],
+  "resources": [],
+  "notation": [
+    [
+      "MiB / GiB",
+      "MiB=2^20 bytes，GiB=2^30 bytes；GB 表示十进制 10^9 bytes。"
+    ],
+    [
+      "host / device time",
+      "host 为 CPU wall-clock；device time 为已完成 CUDA event 边界内区间，二者不可混用。"
+    ],
+    [
+      "alias / mutation",
+      "schema 中的别名和可变性按算子可观察语义理解，不等同于 Python 对象身份。"
+    ],
+    [
+      "教学算例",
+      "示例数字均为代数推导或显式假设，不是目标 GPU 实测 benchmark。"
+    ]
+  ],
+  "sections": [
+    {
+      "id": "19.1",
+      "title": "Dynamo 捕获与 graph break",
+      "purpose": "将首次编译成本摊入明确调用次数，分开报告摊销平均值与后续稳态调用时间。",
+      "sections": [
+        {
+          "heading": "捕获图与 Python 控制流",
+          "paragraphs": [
+            "TorchDynamo 通过监测 Python 执行构造可供后续编译器处理的图区域，并为图建立输入类型、shape 或其他条件的 guards。它不是把任意 Python 程序一次性静态化；遇到数据依赖控制流、不可追踪对象或不支持行为时，可能结束当前图并回到 Python 执行。",
+            "graph break 表示捕获边界，不等于模型数值错误，也不必然说明某个 GPU kernel 慢。一个函数可以被分成多个图区域；区域之间的 Python 执行、张量同步或额外调度会带来成本。要先用日志确认 break 的具体位置和原因，再判断它是否位于热路径。",
+            "guard 让已编译图只在约定条件成立时复用。输入 shape 或 Python 状态变化可能导致 guard 失败并触发重新编译；动态 shape 能降低某些 shape 专用重编译，但也可能限制优化。PyTorch 2.7 的 `torch.compile` 选项及动态形状行为应查对应版本文档，不把某个试验配置视为通用解法。 fullgraph 模式可将未能捕获的行为暴露为错误，适合作为定位和验收约束；它并不会自动使不支持的 Python 语义可编译。按层定位时先用小输入、最小函数复现，记录 PyTorch 版本、后端、选项、shape 与 break trace。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c19-overview.svg",
+            "alt": "Dynamo、AOTAutograd 与 Inductor 构成概念编译路径，graph break 回到 Python，profiler 观察运行落点。 重点看 Dynamo 捕获、graph break 返回 Python 与后续编译路径。",
+            "caption": "Dynamo 图、graph break 与重新编译依 guards 和输入变化；图示不是每个模型的固定执行顺序。"
+          },
+          "equations": [
+            {
+              "label": "摊销编译成本",
+              "mathml": "<mrow><msub><mi>T</mi><mi>per call</mi></msub><mo>=</mo><mfrac><msub><mi>T</mi><mi>compile</mi></msub><mi>N</mi></mfrac><mo>+</mo><msub><mi>T</mi><mi>steady</mi></msub></mrow>",
+              "explanation": "假设单次编译、N 次相同稳态调用且无重编译；冷启动应另报。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "含首次编译的摊销耗时",
+              "given": "1 次编译耗时 120 ms，之后 99 次稳态调用各 2 ms；总计 100 次且无重编译。",
+              "steps": [
+                "总时间=120+99×2=318 ms。",
+                "摊到 100 次为 318/100=3.18 ms/次。",
+                "稳态执行仍为 2 ms/次，首次编译应单列。"
+              ],
+              "conclusion": "一次 120 ms 编译加 99 次 2 ms 执行共 318 ms，均摊 3.18 ms/次；稳态执行仍是 2 ms/次，结果依赖所给调用次数且无重编译。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "管理重新编译与捕获收益",
+              "paragraphs": [
+                "编译的总成本包含首次捕获、代码生成和加载；稳态收益要在后续调用中观察。若请求 shape 持续变化，重新编译成本可能抵消执行加速。应报告首调时间、编译次数、稳态延迟分布和 shape 覆盖，而不是只比较一次 compiled call 与 eager call。",
+                "编译缓存或重用条件受代码、guards、选项和运行环境影响；清理缓存可用于冷启动实验，却不应与正常部署的稳态场景混为一谈。动态 shape 的性能也应按形状类别报告，不能只选容易优化的尺寸代表所有请求。",
+                "`torch._dynamo.explain` 等诊断接口在版本间可能变化，应以 PyTorch 2.7 文档为准。日志中列出的 break、graph 数和 guard 是定位线索，不是性能结论。配合 Python profiler、Torch profiler 和编译器调试日志，确认成本究竟来自编译、Python fallback、kernel 数量还是设备利用。 优化顺序通常是消除无意的同步与数据依赖 Python 分支，减少不必要的 graph boundary，再评估动态 shape/输入结构。不要通过吞掉异常、把数据搬回 CPU或关闭语义检查来“消除” break；应先确定行为能否在图中正确表达。"
+              ],
+              "commonErrors": [
+                "把 graph break 当成单个 kernel 的慢路径。",
+                "忽略 guard 失败与 shape 分布，误把重复编译计为稳态。",
+                "以 fullgraph 开关代替对不支持语义的修正。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "把 graph break 当成单个 kernel 的慢路径。",
+        "忽略 guard 失败与 shape 分布，误把重复编译计为稳态。",
+        "以 fullgraph 开关代替对不支持语义的修正。"
+      ],
+      "lab": {
+        "title": "实验 19.1：验证Dynamo 捕获与 graph break",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证Dynamo 捕获与 graph break的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "某测试有 1 次 120 ms 编译，随后调用 99 次各 2 ms。平均时间（含首次编译，忽略其他成本）是多少？",
+          "answer": "总时间为 120+99×2=318 ms；除以 100 次为 3.18 ms/次。稳态执行为 2 ms/次。两种口径应分别报告，且这是给定样本的算术，不是任何硬件 benchmark 结论。"
+        },
+        {
+          "question": "相同函数分别遇到 3 种 guard 条件，每种首次编译 50 ms，之后执行 1 ms，且每种各调用 10 次。总时间是多少？",
+          "answer": "每类成本为 50+10×1=60 ms，三类共 180 ms。若只把每类首次调用排除，稳态总执行时间是 30 ms；测量应同时记编译次数与输入类别。"
+        }
+      ]
+    },
+    {
+      "id": "19.2",
+      "title": "AOTAutograd 与 functionalization",
+      "purpose": "追踪同一张量连续 mutation 的逻辑版本，解释 functionalization 表达变化与物理存储分配并非一回事。",
+      "sections": [
+        {
+          "heading": "捕获前后向与变换副作用",
+          "paragraphs": [
+            "AOTAutograd 是编译流程中可捕获并变换前向与反向计算的组成部分；具体分区、编译器接线和 pass 会随版本变化。它使后端可在前后向图上做融合、代码生成或保存策略调整，但并不意味着任意 Python backward 都能被静态处理。",
+            "functionalization 可把受支持的原地/视图更新转换为更显式的函数式表示，帮助编译图表达 mutation；它需要准确掌握 alias 与 mutation 语义。若自定义算子 schema 错误、fake 行为不完整或有不可观察副作用，变换可能报错或无法保持正确性。",
+            "一个原地写入可概念化为产生新值并更新别名映射，但实际转换不是简单给每个张量复制。对 view 的更新需维持 base 与 view 的可观察关系。编译成功只能证明当前样例经过转换，不证明所有 alias pattern 都安全。 AOTAutograd 常与 FakeTensor、functionalization 和自定义算子联合工作。遇到失败时先判断发生阶段：Dynamo 捕获、fake 推导、functionalization、前后向分解还是后端 codegen。日志阶段定位避免把元数据错误误报成 Triton 编译问题。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c19-overview.svg",
+            "alt": "Dynamo、AOTAutograd 与 Inductor 构成概念编译路径，graph break 回到 Python，profiler 观察运行落点。 重点看 AOTAutograd 的前后向变换位于捕获与生成之间。",
+            "caption": "变换只覆盖受支持语义；schema、alias 与副作用必须正确，且内部 pass 随版本变化。"
+          },
+          "equations": [
+            {
+              "label": "链式梯度",
+              "mathml": "<mrow><mfrac><mi>∂L</mi><mi>∂x</mi></mfrac><mo>=</mo><mfrac><mi>∂L</mi><mi>∂y</mi></mfrac><mfrac><mi>∂y</mi><mi>∂x</mi></mfrac></mrow>",
+              "explanation": "标量链式法则；张量运算对应 Jacobian-vector product，且需保持 mutation/alias 语义。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "functionalization 的逻辑版本数",
+              "given": "函数对同一张量连续做 2 次原地更新；只数更新后的逻辑值版本，不计初值。",
+              "steps": [
+                "第一次更新产生逻辑版本 v₁。",
+                "第二次更新产生逻辑版本 v₂。",
+                "需表达 2 个更新后版本；不代表必须分配两个完整物理副本。"
+              ],
+              "conclusion": "题设产生两个更新后的逻辑值版本；functionalization 的逻辑表示不意味着运行时一定分配两个完整副本。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "保存策略与梯度边界",
+              "paragraphs": [
+                "前向反向图之间需要传递必要的激活和元数据；保存过多会增加峰值显存，重算过多会增加时间。编译器的分区策略可能选择不同的保存/重算点，但应用语义和数值精度仍需验证，不能假设编译器自动找到服务场景的最优点。",
+                "自定义算子的 autograd 注册必须让梯度公式可由后续系统追踪。opaque 边界内部的计算一般不能被 AOTAutograd 任意拆分；必要时提供正确的 autograd formula，或者用可组合原生算子实现。选择应兼顾编译可见性、维护成本和设备专用优化。",
+                "副作用、随机数、跨调用状态和动态控制会限制可安全变换的范围。若算子依赖全局计数器或修改外部 buffer，应在接口中明确语义，且不要期望 functionalization 自动重写任意 Python 状态。 诊断工具和内部选项以 PyTorch 2.7 为准。先用最小函数复现，再逐步加 mutation、view、autograd 与 custom op；每一步对比 eager/compiled 输出、梯度与 alias 行为，失败阶段与版本记录到回归测试。"
+              ],
+              "commonErrors": [
+                "认为 AOTAutograd 会自动修复错误 schema 或错误梯度。",
+                "把 functionalization 当作消除所有 mutation 限制的通用复制 pass。",
+                "不区分捕获、前后向变换与后端代码生成阶段。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "认为 AOTAutograd 会自动修复错误 schema 或错误梯度。",
+        "把 functionalization 当作消除所有 mutation 限制的通用复制 pass。",
+        "不区分捕获、前后向变换与后端代码生成阶段。"
+      ],
+      "lab": {
+        "title": "实验 19.2：验证AOTAutograd 与 functionalization",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证AOTAutograd 与 functionalization的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "某 forward 保存 64 MiB 激活；编译变换以 20 MiB 临时重算峰值替代该保存，假设其他量不变，账面净减少多少？",
+          "answer": "按简单载荷比较净减少 64−20=44 MiB。真实峰值取决于两者生命周期是否重叠及其他存储，必须从时间线或 allocator 实测验证。"
+        },
+        {
+          "question": "函数有 2 次对同一输入的原地更新。functionalization 若用显式值链表达，至少需表示几次更新后的版本（不计初始值）？",
+          "answer": "至少要表示 2 个更新后的逻辑版本；这不意味着一定分配两个完整物理副本。实际 storage 复用由变换和后端实现决定。"
+        }
+      ]
+    },
+    {
+      "id": "19.3",
+      "title": "Inductor 生成 Triton kernel 的逻辑",
+      "purpose": "用 launch 数变化量解释融合机会，同时把次数减少与实际运行时间改善严格区分。",
+      "sections": [
+        {
+          "heading": "从图到融合与代码生成",
+          "paragraphs": [
+            "TorchInductor 接收编译图并进行布局、融合、调度与代码生成；对 GPU 工作负载，它可在适用路径生成 Triton kernel，也可使用其他运行时或已有实现。不是每个 ATen 节点都对应一个独立 Triton kernel，也不是所有图都必然选择 Triton。",
+            "逐元素链、广播和归约等图结构会影响融合机会；融合可减少中间张量与 launch，却可能提高寄存器压力、改变并行划分或生成更大的 kernel。融合是否有益需测量，而不能只按 kernel 数减少推断。",
+            "代码生成还受 shape、dtype、stride、设备能力、动态符号与调度启发式影响。不同形状可能得到不同 tile 或 kernel；动态 shape 路径可能牺牲部分专门化。固定一个 shape 的 trace 不能代表生产流量所有输入。 Triton 是编译目标之一，不等于 Inductor 的全部语义。调试时先查看图分区与生成代码/调度记录，再用 profiler 看运行时实际 kernel。源代码文件存在不证明被该输入路径调用；运行时加载与设备 trace 才能提供关联证据。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c19-overview.svg",
+            "alt": "Dynamo、AOTAutograd 与 Inductor 构成概念编译路径，graph break 回到 Python，profiler 观察运行落点。 重点看 Inductor 生成/执行阶段；具体是否选择 Triton 依输入与后端而定。",
+            "caption": "Triton 是可能的代码生成落点之一；实际运行 kernel 应通过目标版本 trace 确认。"
+          },
+          "equations": [
+            {
+              "label": "Roofline 计算与带宽上界",
+              "mathml": "<mrow><msub><mi>P</mi><mi>attainable</mi></msub><mo>≤</mo><mi>min</mi><mo>(</mo><msub><mi>P</mi><mi>peak</mi></msub><mo>,</mo><mi>AI</mi><mo>×</mo><mi>BW</mi><mo>)</mo></mrow>",
+              "explanation": "AI 单位为 FLOP/byte、BW 为 byte/s，乘积为 FLOP/s；上界不是性能预测。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "融合的 launch 数变化",
+              "given": "假设一条 elementwise 链 eager 有 4 个 kernel launch，融合后由 1 个 kernel 执行；只比较次数。",
+              "steps": [
+                "减少 4−1=3 次 launch。",
+                "相对基线减少比例=3/4=75%。",
+                "这不等于耗时减少 75%，融合执行成本需实测。"
+              ],
+              "conclusion": "launch 数按题设减少 3 次、即 75%；设备时间还受融合后寄存器、访存和并行划分影响，不能由次数直接推出。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "布局、归约与性能差距",
+              "paragraphs": [
+                "layout 决定线程与元素的映射，影响合并访问、寄存器分布、共享内存使用和归约通信。对 reduction，算子次序与浮点结合方式可能改变数值舍入；编译器融合后结果在容差内合理，不一定逐 bit 与 eager 一致。",
+                "启发式选择需在编译时间和运行时间间权衡。专门化过多可能增加编译缓存与启动开销；通用内核可能在某些 shape 上低效。必须把编译等待、缓存命中与设备执行分开统计，并在多个代表 shape 上验证。",
+                "Inductor 生成 Triton 并不保证性能超过 vendor library；矩阵乘等成熟算子可能由专用库实现。反之，小型 elementwise 链可能因融合降低 launch 与内存流量。实际路径由图与版本决定，应用应检查 profiler 中的调用目标。 排查代码生成问题时保留复现脚本、PyTorch/CUDA/GPU 版本、compile options、shape 与环境变量。内部 debug 输出格式不是稳定 API，正式结论引用版本化文档，并将生成代码检查限定为该版本的诊断证据。"
+              ],
+              "commonErrors": [
+                "把每个图节点映射为一个独立 kernel。",
+                "假设减少 kernel 数一定能减少端到端时间。",
+                "根据生成文件存在就断定运行时使用该 kernel。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "把每个图节点映射为一个独立 kernel。",
+        "假设减少 kernel 数一定能减少端到端时间。",
+        "根据生成文件存在就断定运行时使用该 kernel。"
+      ],
+      "lab": {
+        "title": "实验 19.3：验证Inductor 生成 Triton kernel 的逻辑",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证Inductor 生成 Triton kernel 的逻辑的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "某逐元素链 eager 需要 4 个各 6 μs 的 launch，理想融合为 1 个同等设备工作量 kernel。忽略融合对执行时间的影响，仅 launch 次数减少多少？",
+          "answer": "launch 数从 4 降到 1，减少 3 次，即 75%。这不是速度提升百分比；融合 kernel 的实际设备工作量、寄存器和访存仍需测量。"
+        },
+        {
+          "question": "compiled 路径首次调用 90 ms，其中代码生成/加载 70 ms，设备执行 2 ms。若分解口径相加，其他 host 时间是多少？",
+          "answer": "90−70−2=18 ms。此项是给定账本中未归类的时间，不可直接归因某一组件；需进一步 trace 拆分，并单独报告稳态执行。"
+        }
+      ]
+    },
+    {
+      "id": "19.4",
+      "title": "生成 vs 手写：差距来源",
+      "purpose": "对齐编译冷启动与重复执行次数，判断稳态优势是否足以抵偿本例中的一次性编译成本。",
+      "sections": [
+        {
+          "heading": "公平基线与语义同一性",
+          "paragraphs": [
+            "比较 Inductor 与手写 kernel 前，固定数学定义、dtype、shape、stride、误差容限、输出分配和同步边界。手写版本若预分配输出，而 eager 基线每次分配临时张量，二者测量的并非同一工作；反过来，若编译路径包括首次编译而手写不包括构建时间，也是不公平比较。",
+            "测量分为编译冷启动、稳态设备执行和端到端调用三类。报告中位数与离散性，并说明重复策略；在没有目标设备数据时，不应声称某条路径提升了固定百分比。理论字节和操作数可以解释差距，但不能替代实际 trace。",
+            "可能差距来自融合/拆分、tile 选择、寄存器压力、occupancy、访存布局、库调用、launch、动态 shape 或 Python 提交。Profiler 先回答发生了什么，再通过一次只改变一个因素的实验测试原因。kernel 名称和数量只是一部分证据。 手写实现可能利用特定 shape、设备指令或对齐条件，但维护成本、边界正确性和跨版本稳定性也要计入。若编译器已生成目标库调用或同样的融合内核，手写重写未必改变热点；先确认瓶颈确实位于可替换部分。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c19-overview.svg",
+            "alt": "Dynamo、AOTAutograd 与 Inductor 构成概念编译路径，graph break 回到 Python，profiler 观察运行落点。 重点看编译阶段和运行阶段分离，图中不表达任何速度基准。",
+            "caption": "图用于区分冷启动和执行阶段；比较结论必须使用同工作量、同边界的真实测量。"
+          },
+          "equations": [
+            {
+              "label": "端到端加速比",
+              "mathml": "<mrow><mi>S</mi><mo>=</mo><mfrac><msub><mi>T</mi><mi>baseline</mi></msub><msub><mi>T</mi><mi>optimized</mi></msub></mfrac></mrow>",
+              "explanation": "两个时间必须覆盖相同工作、分配与同步边界；编译成本单独计入部署摊销。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "冷启动与稳态的总时间",
+              "given": "路径 A 每次 4 ms；路径 B 编译 200 ms，之后每次 3 ms；比较运行 100 次。",
+              "steps": [
+                "A 总时间=100×4=400 ms。",
+                "B 总时间=200+100×3=500 ms。",
+                "本次数下 A 少 100 ms；B 稳态每次快 1 ms，摊销阈值另算。"
+              ],
+              "conclusion": "运行 100 次时，A 为 400 ms、B 含编译为 500 ms；若忽略编译，B 的稳态每次快 1 ms，结论仅适用于本例边界。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "把屋顶和时间线结合起来",
+              "paragraphs": [
+                "对每个候选 kernel 计算同口径操作数和流量，再看 GPU 时间线中的实际持续时间、launch 空洞、并发与同步。短小 kernel 可能是 host launch-bound，长流水可能是内存或计算受限；同一算子在不同 shape 上会切换主导成本。",
+                "数值校验至少覆盖随机输入、边界值、非连续输入和目标误差。低精度或融合改变舍入时，采用与任务一致的误差度量；不能通过放宽容差来掩盖漏算、索引错误或 NaN 传播变化。",
+                "一个优化可能减少设备时间却增加 compile 次数或显存常驻，从而降低服务吞吐或提高启动延迟。评估系统级目标时加入请求 shape 频率、批处理和部署缓存，而不只看单一 microbenchmark。 当手写 kernel 胜出，保存可复现参数、编译器版本、目标 GPU、输入分布和正确性报告；当其未胜出，也记录负结果。性能结论属于具体组合，不推广为“自动生成总是慢”或“手写总是快”。"
+              ],
+              "commonErrors": [
+                "只比较一个 shape 或一次调用。",
+                "把首次编译开销混进稳态 kernel 比较。",
+                "忽略输出分配、正确性容差或输入 layout 不同。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "只比较一个 shape 或一次调用。",
+        "把首次编译开销混进稳态 kernel 比较。",
+        "忽略输出分配、正确性容差或输入 layout 不同。"
+      ],
+      "lab": {
+        "title": "实验 19.4：验证生成 vs 手写：差距来源",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证生成 vs 手写：差距来源的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "路径 A 每次 4.0 ms；路径 B 编译 200 ms、之后每步 3.0 ms。运行 100 步时两路径总时间差多少？",
+          "answer": "A 总计 100×4=400 ms；B 总计 200+100×3=500 ms。此次数下 A 少 100 ms；若不计编译，B 稳态每步快 1 ms。部署是否摊销取决于实际调用次数。"
+        },
+        {
+          "question": "目标时间从 10 ms 降到 8 ms，按原时间为基准，节省比例是多少？",
+          "answer": "节省 (10−8)/10=20%。必须确保两次测量边界和工作量相同；否则该比例没有可比意义。"
+        }
+      ]
+    },
+    {
+      "id": "19.5",
+      "title": "自定义算子进 compile 流水线",
+      "purpose": "核对 custom op 的输入输出逻辑载荷，并将 schema、fake、autograd 与目标 backend 的编译验收分开。",
+      "sections": [
+        {
+          "heading": "让 Dispatcher operator 成为图节点",
+          "paragraphs": [
+            "一个可编译的自定义算子需要稳定 schema，使调用能被系统识别；真实 kernel 实现负责数值计算，FakeTensor 实现负责编译时元数据推导，autograd 注册负责前后向关系。torch.library 提供这些注册入口，但每项能力都必须显式实现并分别验收。",
+            "opaque 算子使编译器通常把内部视为边界，因此不会自动融合其内部操作。若用多个原生 PyTorch 算子表达可接受的实现，编译器可以看到更多结构；若自定义 kernel 带来必要性能或外部库能力，opaque 边界是可控的交换。",
+            "编译测试应从纯函数、固定 shape 开始，逐步加 fake 推导、requires_grad、动态尺寸和目标设备。使用 PyTorch 2.7 对应的 `torch.library` API，并确保 fake 与真实算子的输出 shape/dtype/stride 一致；不要在 fake 路径调用真实 GPU kernel。 fullgraph 验收可帮助发现意外 Python graph break，但错误也可能源于其他未支持行为。用 trace 确认 custom op 被捕获为算子节点，检查后端对该节点的处理，再验证目标设备注册确实命中。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c19-overview.svg",
+            "alt": "Dynamo、AOTAutograd 与 Inductor 构成概念编译路径，graph break 回到 Python，profiler 观察运行落点。 重点看自定义算子进入捕获图后仍需后端实现与元数据/梯度契约。",
+            "caption": "捕获 custom op 不等于其内部被融合；仍须验证 fake、autograd 与目标 backend 的实际调用。"
+          },
+          "equations": [
+            {
+              "label": "编译成本账本",
+              "mathml": "<mrow><mi>T</mi><mo>=</mo><msub><mi>T</mi><mi>compile</mi></msub><mo>+</mo><mi>N</mi><msub><mi>T</mi><mi>steady</mi></msub></mrow>",
+              "explanation": "假设 N 次稳态执行且无重新编译，未包含缓存差异、其他 host 成本和并发。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "输入输出逻辑载荷",
+              "given": "custom op 输入与输出各 shape=(64,64)、dtype=FP32；暂不计临时值和事务放大。",
+              "steps": [
+                "元素数=64×64=4096。",
+                "每个张量载荷=4096×4=16,384 bytes=16 KiB。",
+                "输入加输出逻辑载荷为 32 KiB。"
+              ],
+              "conclusion": "输入和输出各有 16 KiB 逻辑载荷，合计 32 KiB；实际事务与 workspace 由实现、缓存和布局决定。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "完整的验收矩阵",
+              "paragraphs": [
+                "至少分成五项：schema/错误条件，CPU 或参考数值，目标设备数值，FakeTensor/动态 shape，梯度与 compile。矩阵覆盖不同 dtype、stride、空/边界 shape 和 mutation/alias。若后端只实现部分组合，给出明确支持表与可诊断错误。",
+                "运行时 fallback 需要被发现。正确输出可能来自 CPU 实现或复合 fallback，而非目标设备 kernel；通过设备 trace、kernel 标记或目标后端调用计数（若有稳定接口）确认落点。禁止依赖未经承诺的内部日志作为唯一生产验收。",
+                "编译缓存与重新编译应按 shape/guard 记录。一个 custom op 在固定尺寸可通过，不代表符号尺寸处理正确；在多个尺寸下检查 fake 形状公式和编译次数。若算子有副作用或 mutation，确认 schema 与编译变换保持一致。 回归测试锁定 PyTorch 版本和目标设备软件栈，并在升级后复跑。错误时输出操作名、输入元数据、版本和当前 compile 阶段，避免吞掉错误后悄悄转成 Python fallback。"
+              ],
+              "commonErrors": [
+                "仅仅成功装饰注册就声称已进入 Inductor 图。",
+                "忘记注册目标 backend 实现或 fake 行为。",
+                "用 eager 正确性代替 compile 与反向验收。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "仅仅成功装饰注册就声称已进入 Inductor 图。",
+        "忘记注册目标 backend 实现或 fake 行为。",
+        "用 eager 正确性代替 compile 与反向验收。"
+      ],
+      "lab": {
+        "title": "实验 19.5：验证自定义算子进 compile 流水线",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证自定义算子进 compile 流水线的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "一个 op 的 64×64 FP32 输入有 4096 元素，输出同形，逻辑载荷分别为输入和输出各多少？",
+          "answer": "每个张量载荷 4096×4=16,384 bytes=16 KiB；输入加输出逻辑载荷为 32 KiB。实际 kernel 读写事务可能因缓存、布局或额外临时值不同。"
+        },
+        {
+          "question": "固定 shape 编译通过，扩展到两个 shape bucket 后发生 2 次编译，每次 40 ms，之后共执行 30 次各 1 ms。总时间是多少？",
+          "answer": "编译 2×40=80 ms，执行 30 ms，合计 110 ms。应另报 30 ms 稳态执行；如果每个 bucket 调用分布不同，还需按真实请求顺序测量。"
+        }
+      ]
+    },
+    {
+      "id": "19.6",
+      "title": "DTensor / FSDP2 的算子视角",
+      "purpose": "从全局向量切分推导每 rank 的本地载荷，再识别该局部账本未包含的通信和 padding。",
+      "sections": [
+        {
+          "heading": "从逻辑张量到分布式布局",
+          "paragraphs": [
+            "DTensor 为分布式张量描述全局逻辑 shape、DeviceMesh 与 placements，例如沿某维 shard 或在 mesh 维度 replicate。算子执行时，局部 shard 的 shape 与全局 shape 不同；某些运算可本地完成，另一些需要通信或改变布局。操作是否支持某种 placement 以 PyTorch 2.7 对应文档为准。",
+            "逐元素操作通常可沿兼容布局本地计算；跨 shard reduction 可能需要 all-reduce 或 reduce-scatter；矩阵乘则取决于 M/N/K 的切分方式。不能仅从 Python 表达式判断通信，需追踪 placement propagation、redistribution 和 collective。",
+            "FSDP2 的 fully_shard 风格 API 按模块管理参数分片、all-gather 与梯度 reduce-scatter 生命周期；具体参数和行为依版本而定。算子看到的局部参数和计算形状可能受 pre-forward / post-forward hook 与通信重叠影响。 分布式性能不仅是 kernel 时间。collective 等待、拓扑、网络拥塞、bucket 大小和计算通信重叠会改变关键路径。单 GPU microbenchmark 不能解释多 GPU step 时间；需用带 rank 与通信事件的时间线验证。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c19-overview.svg",
+            "alt": "Dynamo、AOTAutograd 与 Inductor 构成概念编译路径，graph break 回到 Python，profiler 观察运行落点。 重点看编译后的算子仍处在分布式布局和通信语境中。",
+            "caption": "分布式布局可引入 redistribution 与 collective；图中的流程不指定具体拓扑或通信算法。"
+          },
+          "equations": [
+            {
+              "label": "均匀切分的本地长度",
+              "mathml": "<mrow><msub><mi>n</mi><mi>local</mi></msub><mo>=</mo><mfrac><msub><mi>n</mi><mi>global</mi></msub><mi>W</mi></mfrac></mrow>",
+              "explanation": "假设沿该维均匀切分且全局长度可被 world size W 整除。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "均匀切分本地载荷",
+              "given": "全局向量长度 1024，沿该维均匀分给 4 个 rank，元素为 FP32。",
+              "steps": [
+                "每 rank 本地长度=1024/4=256。",
+                "本地 shard 逻辑载荷=256×4=1024 bytes。",
+                "即 1 KiB，不含通信和 padding。"
+              ],
+              "conclusion": "均匀切分后每 rank 持有 256 个元素、即 1 KiB FP32 逻辑载荷；该值不包括 collective buffer 或布局 padding。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "识别布局转换成本",
+              "paragraphs": [
+                "若算子要求某种 placement，系统可能插入 redistribute。转换可包含 collective，也可只做局部视图/重排；应把通信字节、方向、参与 rank 和等待时间列入账本。布局转换的正确性属于全局分布式语义，局部数值通过并不足够。",
+                "对 shard 维度做求和时，先辨明结果是局部部分和还是全局和；两者 shape 可能相同，但数值定义不同。API 的 placement 传播规则要查版本文档，并用单进程参考结果比较多个 rank 的输出与梯度。",
+                "FSDP2 参数 all-gather 可能与计算重叠，因此通信时间不能简单累加到每个 kernel 时长上。Profiler 需跟踪依赖和 overlap，确认是否有长时间暴露通信、GPU 空闲或频繁小 collective。 实验记录 mesh 拓扑、world size、rank mapping、batch、参数分片策略、通信后端、混合精度和同步点。避免在单节点样例上把拓扑结论推广到多节点，也不要假设某个 collective 在所有设备上采用相同实现。"
+              ],
+              "commonErrors": [
+                "把全局 Tensor shape 当作每个 rank 的本地 shape。",
+                "忽略隐式 redistribute 与 collective 的成本。",
+                "把局部 reduction 误认为全局归约。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "把全局 Tensor shape 当作每个 rank 的本地 shape。",
+        "忽略隐式 redistribute 与 collective 的成本。",
+        "把局部 reduction 误认为全局归约。"
+      ],
+      "lab": {
+        "title": "实验 19.6：验证DTensor / FSDP2 的算子视角",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证DTensor / FSDP2 的算子视角的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "全局向量长度 1024 均匀分给 4 个 rank，按元素切分时每 rank 局部长度是多少？若每个元素 FP32，本地 shard 逻辑载荷是多少？",
+          "answer": "每 rank 长度为 1024/4=256；FP32 载荷为 256×4=1024 bytes=1 KiB。此值不含通信 buffer、padding 或额外参数。"
+        },
+        {
+          "question": "每 rank 对长度 256 的局部 shard 求和，若最终要全局 sum，4 个 rank 的部分和还需合并。若使用理想单值 all-reduce，每 rank 至少提供几个部分和数值？",
+          "answer": "每 rank 提供一个标量部分和，4 个标量通过全局归约得到全局结果。通信算法的实际消息/字节与协议会随后端和规模变化，不能由此简化为固定链路时间。"
+        }
+      ]
+    },
+    {
+      "id": "19.7",
+      "title": "Profiler 与 kineto 读法",
+      "purpose": "用 trace 时间区间的并集处理 host/device 重叠，避免把同时发生的提交与执行重复计时。",
+      "sections": [
+        {
+          "heading": "把 host、device 与编译事件对齐",
+          "paragraphs": [
+            "PyTorch Profiler 使用 Kineto 生态收集 CPU 与设备活动；trace 可以关联 Python/ATen 调用、kernel、拷贝、同步及部分内存事件。活动类别、支持设备和导出格式依版本构建与 profiler 配置而异，应使用 PyTorch 2.7 官方 profiler 文档及实际环境验证。",
+            "CPU 算子范围与 GPU kernel 时间通常不是可直接相加的两个互斥量：CPU 可能在提交下一项时与 GPU 执行重叠。GPU event 的父子范围、launch 延迟和设备持续时间需结合时间线阅读，而不是用表格总和解释 wall-clock。",
+            "先启用最小活动集合并使用 warmup/active schedule，减少 trace 大小和测量扰动。记录 profiler 是否同步、是否采样形状或堆栈、是否开启 memory profiling；这些选项可显著增加开销。短 kernel 可能在 profiler 下呈现不同占比。 torch.compile 下还要分辨编译日志、Python graph capture 与运行时 kernel trace。Profiler 展示执行发生了什么，但不自动说明编译器为何这样选择；结合 graph break/recompile 日志和生成代码诊断才能建立因果链。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c19-overview.svg",
+            "alt": "Dynamo、AOTAutograd 与 Inductor 构成概念编译路径，graph break 回到 Python，profiler 观察运行落点。 重点看 profiler 用于核对运行落点，而不是单独解释编译器选择原因。",
+            "caption": "trace 提供执行证据但会有采集开销；并发 kernel 的累计时长可能超过墙钟窗口。"
+          },
+          "equations": [
+            {
+              "label": "trace 窗口内累计时间比",
+              "mathml": "<mrow><mi>R</mi><mo>=</mo><mfrac><mo>∑</mo><msub><mi>t</mi><mi>kernel</mi></msub><msub><mi>T</mi><mi>window</mi></msub></mfrac></mrow>",
+              "explanation": "累计 kernel 时长/墙钟窗口；并发时 R 可大于 1，不能称为硬件 occupancy。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "trace 窗口中重叠时间",
+              "given": "CPU 提交区间 0.3 ms 与 GPU 执行 1.2 ms 完全重叠；GPU 前另有 0.2 ms 等待，假设无其他依赖。",
+              "steps": [
+                "重叠区间取并集，不将 0.3 ms 重复相加。",
+                "wall-clock 段长约为 0.2+1.2=1.4 ms。",
+                "若时间线边界关系不同，应从原始时间戳重算。"
+              ],
+              "conclusion": "在题设时间关系成立时区间并集约为 1.4 ms，CPU 提交与 GPU 执行不重复相加；应以 trace 时间戳确认真实边界。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "trace 的证据与局限",
+              "paragraphs": [
+                "查看长时间 GPU 空洞时，沿依赖向前检查：CPU 是否未及时提交、前序 kernel 是否未完成、是否等待同步/通信、是否数据拷贝阻塞。单张 trace 只能反映被采样的执行，不代表所有请求或设备状态。",
+                "设备利用率不是单一的性能结论。高利用率可能伴随低有效吞吐，低利用率可能是短任务、CPU 限制或并发不足。结合 kernel duration、launch 数、内存/计算计数器和用户指标解释；避免把一个百分数直接当瓶颈。",
+                "Kineto 的活动时间戳、设备时钟和外部 Nsight 工具的测量边界可能不同。跨工具比较前确认同步、clock domain、采样与 replay；不应把两个工具中名称相同的统计字段假定为完全同一口径。 可复现报告保存 trace 配置、脚本、PyTorch/CUDA/驱动版本及代表性输入；trace 可能含模型名称、路径或数据标识，分享前需审查隐私。将 profiler 用作诊断工具而非无开销 benchmark。"
+              ],
+              "commonErrors": [
+                "把 CPU launch 区间与 GPU kernel 区间相加当作总时间。",
+                "忽略 trace 开销和捕获/编译阶段。",
+                "只凭设备利用率断言内存或计算瓶颈。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "把 CPU launch 区间与 GPU kernel 区间相加当作总时间。",
+        "忽略 trace 开销和捕获/编译阶段。",
+        "只凭设备利用率断言内存或计算瓶颈。"
+      ],
+      "lab": {
+        "title": "实验 19.7：验证Profiler 与 kineto 读法",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证Profiler 与 kineto 读法的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "trace 中 CPU 提交区间 0.3 ms 与 GPU 执行区间 1.2 ms 完全重叠，设备执行前另有 0.2 ms 等待。该段 wall-clock 约是多少？",
+          "answer": "完全重叠的 0.3 ms 不重复相加，区间长度约为等待 0.2+GPU 1.2=1.4 ms（假设提交在等待期间已完成且没有其他依赖）。若边界关系不同，应从 trace 时间戳重算。"
+        },
+        {
+          "question": "某 profiler 采样窗口墙钟 10 ms，发现目标 kernel 设备执行总时长 6 ms。按该窗口算 kernel 时间占比是多少？",
+          "answer": "6/10=60%。这只是该采样窗口中的累计设备时长比例；若多个 kernel 并行，累计可超过墙钟窗口，且 60% 不能单独说明瓶颈。"
+        }
+      ]
+    }
+  ],
+  "chapterProject": {
+    "title": "项目：为 torch.compile 与 Inductor 建立可复现验收包",
+    "goal": "交付一个最小算子/工作负载和可重跑验收包，将接口契约、正确性、元数据与运行路径分别验证。",
+    "deliverables": [
+      "定义精确算子语义、版本范围、输入支持表和至少一个明确不支持的条件。",
+      "提供 CPU/参考结果及目标实现；适用时提供 schema、fake/meta 与 autograd 注册。",
+      "提供正常、边界、梯度/compile 或时序/内存测试，并保存原始 trace 或断言输出。",
+      "报告版本、运行命令、shape/dtype/stride、单位、统计边界与局限。"
+    ],
+    "rubric": [
+      [
+        "正确性与单位",
+        "30%",
+        "公式、元数据、数值与边界行为可复算。"
+      ],
+      [
+        "路径证据",
+        "25%",
+        "dispatch、fake/gradient、trace 或内存依据可核验。"
+      ],
+      [
+        "版本与兼容",
+        "20%",
+        "明确 PyTorch/设备版本及支持、不支持组合。"
+      ],
+      [
+        "复现质量",
+        "15%",
+        "干净进程可按命令重跑，原始证据完整。"
+      ],
+      [
+        "结论边界",
+        "10%",
+        "区分假设、实测与未验证事项，不虚报性能。"
+      ]
+    ]
+  },
+  "references": [
+    {
+      "title": "PyTorch 2.7: torch.compile",
+      "url": "https://docs.pytorch.org/docs/2.7/generated/torch.compile.html",
+      "version": "2.7",
+      "use": "用于核对 2.7 版本 API 或实现细节。"
+    },
+    {
+      "title": "PyTorch 2.7: Compiler troubleshooting",
+      "url": "https://docs.pytorch.org/docs/2.7/torch.compiler_troubleshooting.html",
+      "version": "2.7",
+      "use": "用于核对 2.7 版本 API 或实现细节。"
+    },
+    {
+      "title": "PyTorch 2.7: torch.library custom operators",
+      "url": "https://docs.pytorch.org/docs/2.7/library.html#torch.library.custom_op",
+      "version": "2.7",
+      "use": "用于核对 2.7 版本 API 或实现细节。"
+    },
+    {
+      "title": "PyTorch 2.7: DTensor",
+      "url": "https://docs.pytorch.org/docs/2.7/distributed.tensor.html",
+      "version": "2.7",
+      "use": "用于核对 2.7 版本 API 或实现细节。"
+    },
+    {
+      "title": "PyTorch 2.7: Fully Sharded Data Parallel (FSDP2)",
+      "url": "https://docs.pytorch.org/docs/2.7/distributed.fsdp.fully_shard.html",
+      "version": "2.7",
+      "use": "用于核对 2.7 版本 API 或实现细节。"
+    },
+    {
+      "title": "PyTorch 2.7: Profiler",
+      "url": "https://docs.pytorch.org/docs/2.7/profiler.html",
+      "version": "2.7",
+      "use": "用于核对 2.7 版本 API 或实现细节。"
+    }
+  ],
+  "editorialNote": "本章为工程教材内容。PyTorch 的公开 API 以标注的 2.7 文档为准，Dispatcher、编译器与运行时的内部细节以 v2.7.1 对应源码为版本锚点；后续版本可能变化。示例数字均为可复算的教学假设，不声称任何设备实测结果。"
+}

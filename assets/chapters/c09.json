@@ -1,0 +1,881 @@
+{
+  "schemaVersion": 1,
+  "chapterId": "c09",
+  "title": "Attention 家族：FA1 → FA4",
+  "subtitle": "从注意力的数学与访存出发，理解分块、在线归一化、decode 并行和 KV 管理；算法、硬件与软件支持均须绑定版本。",
+  "estimatedStudyHours": 16,
+  "readingGuide": "先从标准 attention 的张量形状、softmax 和读写需求建立参照，再阅读 FlashAttention 的 IO-aware 思路和不同代际。之后转向 decode 的并行不足、GQA/MQA/MLA、稀疏方法、paged KV 与变长 batch。FlashAttention 版本及后端支持会随 release 和 GPU 架构变化；论文中的算法贡献、仓库当前实现和目标环境可用性是不同事实，必须分别核验。所有项目数字都是手算规模示例，不是 benchmark。",
+  "outcomes": [
+    "从 Q、K、V 形状推导注意力计算量、主要中间量和访存瓶颈。",
+    "推导 online softmax 状态合并，说明 FlashAttention 如何避免完整 score/probability 矩阵物化及其反向重计算取舍。",
+    "解释 FA2 的并行划分思路及 FA3 的 Hopper/异步流水/低精度背景，不把论文机制泛化为所有 release。",
+    "审慎分析 FA4 与 Blackwell 的代际映射，按实际仓库、版本、设备和 backend 验证支持。",
+    "解释 decode 阶段 split-KV、GQA/MQA/MLA、稀疏与线性注意力的不同数据结构。",
+    "计算 paged KV 与 ragged batch 的容量、内部碎片和 padding 效率，并设计诊断实验。"
+  ],
+  "prerequisites": [
+    "理解矩阵乘、softmax、张量维度、浮点稳定性及 GPU 内存层级。",
+    "掌握前序 Triton/CUDA tile 概念，能以 PyTorch SDPA 或独立数学实现作为参考。",
+    "设备实验需要具体 GPU、驱动、PyTorch 和可用 FlashAttention/backend 组合；CPU 推导不能证明特定版本可运行或具有性能收益。"
+  ],
+  "resources": [
+    {
+      "label": "下载：online softmax CPU 参考实现",
+      "path": "assets/chapters/c09/attention_online_reference.py",
+      "description": "用确定性标量样例比较直接 softmax 加权和与分块状态合并；验证数学语义，不是 GPU kernel 或性能基准。"
+    }
+  ],
+  "roadmap": [
+    ["1 · 数学", "建立注意力表达式、形状、计算量与显式中间张量基线。"],
+    ["2 · IO 与算法", "学习 online softmax、分块与不同训练/推理执行策略。"],
+    ["3 · 代际", "把 FA1/FA2/FA3/FA4 作为项目/论文脉络并绑定硬件与 release。"],
+    ["4 · Decode", "解决单 token 查询的并行不足，并组织 KV cache。"],
+    ["5 · 系统", "分析多查询头、稀疏、paged storage 和 ragged batch 的实际成本。"]
+  ],
+  "notation": [
+    ["B, Hq, Hkv", "batch 数、query 头数与 key/value 头数；GQA/MQA 下 Hkv 可小于 Hq。"],
+    ["Lq, Lk", "query 与 key/value 序列长度；self-attention 中常相同，decode 中 Lq 常为 1。"],
+    ["d, dv", "query/key 和 value 的头维度；实现可对它们施加不同约束。"],
+    ["Q,K,V", "query、key、value 张量；head、batch、序列和特征轴的布局必须明确。"],
+    ["m,l,o", "online softmax 的行最大值、相对最大值的指数和与加权输出累积。"],
+    ["P", "KV page/token block 大小；页表将逻辑 token block 映射至物理块。"]
+  ],
+  "sections": [
+    {
+      "id": "9.1",
+      "title": "Attention 数学与访存特征",
+      "purpose": "从 scaled dot-product attention 的精确定义出发，识别计算量、score 中间量和主要访存范围。",
+      "sections": [
+        {
+          "heading": "9.1.1 QKᵀ、缩放、mask 与 V",
+          "paragraphs": [
+            "单头 scaled dot-product attention 先计算 QKᵀ，再乘 1/√d，加入 mask/bias 后对 key 轴做 softmax，最后与 V 相乘。批次、头、序列和特征轴需要贯穿所有张量定义；causal mask 的有效键集合依 query 位置变化，padding mask 则由每条序列实际长度决定。",
+            "标准实现可以显式构造 Lq×Lk score 和概率矩阵，教学上直观，但其存储随序列长度乘积增长。FlashAttention 不是改变 attention 数学结果的近似稀疏方法，而是通过分块与在线归一化减少中间矩阵的物化/搬运；实际浮点顺序会变，输出通常按容差而非逐位比较。"
+          ],
+          "equations": [
+            {
+              "label": "Scaled dot-product attention",
+              "mathml": "<mrow><mi>O</mi><mo>=</mo><mi>softmax</mi><mo>(</mo><mfrac><mrow><mi>Q</mi><msup><mi>K</mi><mi>T</mi></msup></mrow><msqrt><mi>d</mi></msqrt></mfrac><mo>+</mo><mi>M</mi><mo>)</mo><mi>V</mi></mrow>",
+              "explanation": "M 表示 additive mask/bias；若使用布尔 mask，需按调用 API 的语义转换成有效/屏蔽位置。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c09-overview.svg",
+            "alt": "注意力从 Q、K 生成 score，经缩放和 softmax 权重后与 V 相乘；分块实现避免将全量矩阵作为持久中间物化。",
+            "caption": "显式数学数据流与分块数据流的概念对照；非特定 GPU 的性能图。"
+          },
+          "workedExamples": [
+            {
+              "title": "显式 score 矩阵的尺寸",
+              "given": "单 batch、单头，Lq=1024、Lk=2048，score 元素采用 FP32；只计算一个头的矩阵容量。",
+              "steps": [
+                "score 元素数为 1024·2048=2,097,152。",
+                "单份矩阵的字节数为 2,097,152·4=8,388,608 bytes=8 MiB。",
+                "若还物化概率矩阵，另有同样逻辑容量；具体实现能否复用/不物化需看执行路径。"
+              ],
+              "conclusion": "容量按 MiB (2²⁰ bytes) 表示；这是单头逻辑张量大小，不是实测峰值显存或 HBM 流量。"
+            }
+          ]
+        },
+        {
+          "heading": "9.1.2 计算量与 IO 不是同一个瓶颈",
+          "paragraphs": [
+            "忽略低阶操作，QKᵀ 与权重乘 V 各约需要 2LqLk d FLOPs，合计约 4LqLk d（若 value 维 dv 不等于 d，则第二项为 2LqLk dv）。score 矩阵的读写和 Q/K/V 的访问取决于实现分块、缓存复用与 dtype；FLOPs 相同的 kernel 可能因访问方式和并行不足而有不同延迟。",
+            "长序列分析需要明确每个头的矩阵规模、是否 causal、有效键比例和 batch 形状。causal attention 理想情况下仅计算三角区域，但不同实现可能使用不同 tile 跳过策略；不能仅把三角元素数换算成实际节省。用 Nsight Systems 找关键路径，Compute 指标和实际内存事务帮助验证瓶颈，不能用理论字节直接命名为 HBM 流量。"
+          ],
+          "equations": [
+            {
+              "label": "稠密 attention 主计算量",
+              "mathml": "<mrow><mi>F</mi><mo>≈</mo><mn>2</mn><msub><mi>L</mi><mi>q</mi></msub><msub><mi>L</mi><mi>k</mi></msub><mi>d</mi><mo>+</mo><mn>2</mn><msub><mi>L</mi><mi>q</mi></msub><msub><mi>L</mi><mi>k</mi></msub><msub><mi>d</mi><mi>v</mi></msub></mrow>",
+              "explanation": "按稠密乘加各计一次浮点操作；softmax、mask、缩放和地址计算未计入。"
+            }
+          ],
+          "table": {
+            "caption": "注意力分析中的四种规模",
+            "headers": ["量", "大致依赖", "不能混淆"],
+            "rows": [
+              ["计算量", "Lq·Lk·(d+dv)", "不等于耗时"],
+              ["显式 score 容量", "Lq·Lk·score 字节宽", "不等于实际峰值分配"],
+              ["Q/K/V 容量", "Lq、Lk 与头维度", "不等于重复访问流量"],
+              ["有效注意力项", "mask/稀疏模式", "不自动等于硬件跳过的工作量"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 9A：建立注意力 shape 与字节账本",
+        "goal": "对一组 prefill 与 decode shape 分别核对数学工作量、显式矩阵尺寸和参考输出。",
+        "setup": ["选择目标 PyTorch SDPA 或明确的参考实现，记录 mask 和 dropout 语义。", "固定 B、H、Lq、Lk、d、dv、dtype 与实际 layout。"],
+        "steps": [
+          "用小 shape 手算 QKᵀ、softmax 轴及与 V 相乘的输出维度。",
+          "按 score dtype 计算显式矩阵逻辑容量，并单独标注未计入的临时量。",
+          "对 causal、padding 和无 mask 情况分别生成参考输出。",
+          "比较候选实现输出误差，并检查行概率和、mask 位置及边界 token。",
+          "记录设备计数器是否实际观测到对应的 DRAM/L2 流量，不用逻辑字节替代。"
+        ],
+        "acceptance": ["张量维度和 FLOP 计数可复算，含低阶项遗漏声明。", "mask 语义与参考调用一致，误差符合预定容差。", "容量估算与物理 profiler 流量分开呈现。"],
+        "limitations": "PyTorch backend 会按设备、dtype、shape 和 release 选择不同实现；某次 SDPA 调用不能代表所有路径。"
+      },
+      "exercises": [
+        {"question": "单头 Lq=512、Lk=512、d=dv=64 的主 FLOP 估计是多少？", "answer": "两次矩阵乘合计约 4·512·512·64=67,108,864 FLOPs，约 67.1 MFLOPs；不含 softmax 等低阶操作。"},
+        {"question": "Lq=256、Lk=1024 的 FP16 score 矩阵逻辑容量是多少？", "answer": "256·1024=262,144 个元素，乘 2 bytes/元素为 524,288 bytes，即 512 KiB。"}
+      ]
+    },
+    {
+      "id": "9.2",
+      "title": "FA1：online softmax 与重计算",
+      "purpose": "理解 online softmax 的可合并状态以及 FlashAttention 的 IO-aware 分块与反向重计算动机。",
+      "sections": [
+        {
+          "heading": "9.2.1 在线维护最大值、分母与加权输出",
+          "paragraphs": [
+            "沿 key/value 轴分块处理时，可为每个 query 行维护当前 score 最大值 m、相对最大值的指数和 l，以及加权 value 累积 o。新块到达后先合并最大值，再把旧状态与新块状态按指数尺度重标；最终输出 o/l。这个状态使算法无需把完整 score 与概率矩阵存回高带宽显存。",
+            "对注意力块，块内 score 还要先应用缩放和 mask，计算局部 max、指数权重及局部 value 加权和。若一块完全被 mask，应按空状态处理，避免对负无穷做无定义的减法。不同分块顺序导致舍入差异；online 公式数学等价并不保证逐位一致。"
+          ],
+          "equations": [
+            {
+              "label": "online softmax 状态合并",
+              "mathml": "<mrow><mi>m</mi><mo>=</mo><mi>max</mi><mo>(</mo><msub><mi>m</mi><mi>a</mi></msub><mo>,</mo><msub><mi>m</mi><mi>b</mi></msub><mo>)</mo><mo>;</mo><mspace width=\"0.4em\"/><mi>l</mi><mo>=</mo><msub><mi>l</mi><mi>a</mi></msub><msup><mi>e</mi><mrow><msub><mi>m</mi><mi>a</mi></msub><mo>−</mo><mi>m</mi></mrow></msup><mo>+</mo><msub><mi>l</mi><mi>b</mi></msub><msup><mi>e</mi><mrow><msub><mi>m</mi><mi>b</mi></msub><mo>−</mo><mi>m</mi></mrow></msup></mrow>",
+              "explanation": "a、b 为两个 score 子集；l 是以各自最大值为基准的指数和，实际实现可用稳定 exp 计算。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c09-overview.svg",
+            "alt": "两个 key/value tile 分别产生局部 m、l、加权输出，再按共同最大值重标并合并。",
+            "caption": "online softmax 状态图；示意合并关系，不表示具体寄存器映射。"
+          },
+          "workedExamples": [
+            {
+              "title": "两个 score 的在线加权输出",
+              "given": "scores=[1,2]，对应标量 values=[10,20]；自然指数，FP64 手算近似。",
+              "steps": [
+                "共同最大值 m=2；指数权重为 [e⁻¹,1]，总和 l≈1.3679。",
+                "加权累积 o=10e⁻¹+20≈23.6788。",
+                "输出 o/l≈17.3106。"
+              ],
+              "conclusion": "逐块在线合并应与此全量公式在数值容差内一致；它不需要先保存完整概率向量。"
+            }
+          ]
+        },
+        {
+          "heading": "9.2.2 IO-aware 分块与 backward 重计算",
+          "paragraphs": [
+            "FlashAttention 的关键思想是围绕片上存储分块处理 Q、K、V，并在块间更新归一化统计量，从而减少完整注意力矩阵在高带宽显存中的读写。分块尺寸受目标 GPU 资源、布局和 kernel 实现约束；“IO-aware”是算法组织原则，不等价于每种 shape 都更快。",
+            "反向传播可以保存必要的行统计量，再重新计算部分 score/probability，而不是存储所有中间矩阵，以额外计算换取较少的显存占用。重计算是否划算取决于训练批次、序列长度、精度和设备计算/存储平衡。论文算法与开源 package 当前提供的 API、平台和 dtype 支持应分别检查。"
+          ],
+          "equations": [
+            {
+              "label": "注意力输出的最终归一化",
+              "mathml": "<mrow><mi>O</mi><mo>=</mo><mfrac><mi>o</mi><mi>l</mi></mfrac></mrow>",
+              "explanation": "o 为按共同稳定尺度累计的加权 V，l 为相同尺度的 softmax 分母。"
+            }
+          ],
+          "table": {
+            "caption": "显式实现与 online 分块思路对照",
+            "headers": ["维度", "显式 score 路径", "online 分块路径"],
+            "rows": [
+              ["中间值", "可能物化 Lq×Lk 矩阵", "维护块级状态而不保存完整矩阵"],
+              ["计算", "score 后单独归一化/乘 V", "块内更新并可能重算反向中间量"],
+              ["资源约束", "中间矩阵容量随序列乘积增大", "tile 和片上资源影响并行组织"],
+              ["数值", "某一归约顺序", "不同顺序可造成舍入差异"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 9B：手工实现两个块的 online 状态合并",
+        "goal": "在小规模 CPU/张量参考中验证 online softmax 与加权输出状态，再连接到目标 kernel 概念。",
+        "setup": ["选取低精度可控的小数组并使用 FP64 参考计算。", "定义空块、mask 和误差比较约定。"],
+        "steps": [
+          "实现全量稳定 softmax 加权 V 的 oracle。",
+          "把 key/value 切成两个及多个块，逐块更新 m、l、o。",
+          "比较不同分块顺序的输出和行归一化结果，记录最大绝对误差。",
+          "插入全 mask 块和极端 logits，检查空状态与有限值处理。",
+          "对目标 FlashAttention package 只使用当前 release 文档列出的接口，并独立验证支持。"
+        ],
+        "acceptance": ["在线状态合并在预定容差内匹配全量 oracle。", "全 mask 与极端值边界有明确处理，不产生未解释 NaN。", "package 版本/设备支持与数学原型验证分栏记录。"],
+        "limitations": "手工 Python 合并验证数学关系，不验证 GPU kernel 的性能、同步、布局或 release-specific 支持。"
+      },
+      "exercises": [
+        {"question": "两个块最大值分别 m₁=3、m₂=1，相应指数和 l₁=2、l₂=4，合并后的 m 与 l 为何？", "answer": "m=3；l=2·e⁰+4·e⁻²≈2+0.5413=2.5413。"},
+        {"question": "FlashAttention 用重计算换取较少中间存储，是否必然降低训练总时间？", "answer": "不必然。额外计算和 kernel 组织可能抵消存储收益，实际训练时间需在相同模型、精度、设备和计时边界下测量。"}
+      ]
+    },
+    {
+      "id": "9.3",
+      "title": "FA2：分块策略与并行划分",
+      "purpose": "理解 FA2 对 work partitioning 和并行度的关注，并将论文算法层面与实际 package 配置区分。",
+      "sections": [
+        {
+          "heading": "9.3.1 并行划分不止一个序列 tile",
+          "paragraphs": [
+            "当一个 query tile 处理整段 key 序列时，单个 block 的工作量可能很大，而可并行的 query tile 数又可能不足。FA2 相关工作讨论了改善 thread/block 工作划分、减少非矩阵乘开销及提高并行度等思路；具体算法细节应以论文正文为依据，不能简化为一条固定 tile 配置。",
+            "矩阵乘主循环和 softmax 归约之间存在数据依赖：score tile 需要沿 key 方向归约，随后更新加权 V。划分维度会影响共享数据、同步和部分结果合并的需求。评价策略时结合 batch/头数、序列长度和 head dimension，不能只从一个模型的平均 shape 得出普遍并行结论。"
+          ],
+          "equations": [
+            {
+              "label": "输出 query tile 的逻辑并行数",
+              "mathml": "<mrow><mi>G</mi><mo>=</mo><mi>B</mi><mo>·</mo><msub><mi>H</mi><mi>q</mi></msub><mo>·</mo><mo>⌈</mo><mfrac><msub><mi>L</mi><mi>q</mi></msub><msub><mi>B</mi><mi>q</mi></msub></mfrac><mo>⌉</mo></mrow>",
+              "explanation": "这是仅按 query tile 估算的独立工作数量；key 轴额外拆分、调度及资源占用另计。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c09-overview.svg",
+            "alt": "多个 query tile 与 key/value tile 形成分块遍历，展示 query 方向并行单位及 K/V 子块循环。",
+            "caption": "并行划分概念图；具体 FA2 版本/配置并非唯一。"
+          },
+          "workedExamples": [
+            {
+              "title": "query tile 数的形状敏感性",
+              "given": "batch B=1、Hq=8、Lq=64；比较逻辑 query tile 尺寸 Bq=64 与 Bq=16。",
+              "steps": [
+                "Bq=64 时，query tile 工作数为 1·8·ceil(64/64)=8。",
+                "Bq=16 时，工作数为 1·8·ceil(64/16)=32。",
+                "这只是可分派的 query 工作项数量；更小 tile 同时改变资源与归约代价。"
+              ],
+              "conclusion": "工作项数量增加不保证时间缩短，必须测量实际设备映射与效率。"
+            }
+          ]
+        },
+        {
+          "heading": "9.3.2 论文、API 与实际 backend 三层证据",
+          "paragraphs": [
+            "FA2 论文提出的算法改进与某一开源 release 中的 kernel 选择不是同一个层次。一个 API 可能为不同 GPU、dtype、head dimension 或 causal 模式派发不同实现；安装包不支持的组合可能报错、回退或使用另一条路径，具体行为必须查当前文档并实测。",
+            "自实现 FA2 forward 时先验证参考输出、mask、缩放、尾块与累加精度，再做 tile 调试。性能报告注明是自写实现、官方 FlashAttention package 还是 PyTorch SDPA；不把不同方法的结果都统称为“FA2”。计时需排除或单独报告编译、分配与同步。"
+          ],
+          "equations": [
+            {
+              "label": "每个 query tile 遍历 key tile 的次数",
+              "mathml": "<mrow><mi>R</mi><mo>=</mo><mo>⌈</mo><mfrac><msub><mi>L</mi><mi>k</mi></msub><msub><mi>B</mi><mi>k</mi></msub></mfrac><mo>⌉</mo></mrow>",
+              "explanation": "R 是逻辑遍历次数；causal 跳过与具体 kernel 的 tile 规则会改变实际访问。"
+            }
+          ],
+          "table": {
+            "caption": "解读 FA2 结果时标明的层次",
+            "headers": ["层次", "记录项", "避免的混淆"],
+            "rows": [
+              ["算法", "论文方法、适用假设", "将论文结果等同本地代码"],
+              ["实现", "仓库、release、API 与派发路径", "将所有 package 路径称作同一 kernel"],
+              ["环境", "设备、驱动、框架、dtype", "跨 GPU/软件版本外推"],
+              ["测量", "shape、边界、样本和统计", "引用单个最快样本"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 9C：复现并审查一条 FA2 forward 路径",
+        "goal": "建立独立 reference 和明确的 shape/版本记录，再测试可用实现的正确性与性能边界。",
+        "setup": ["阅读 FlashAttention 论文及当前官方仓库安装/支持说明。", "固定可用 GPU、package/commit、PyTorch 与 CUDA 环境。"],
+        "steps": [
+          "先在小尺寸上实现或验证 QK、mask、softmax、PV 的参考定义。",
+          "测试当前 release 明确支持的 dtype、head dimension 和 causal 组合。",
+          "对小规模随机输入比较输出误差，并覆盖长度尾块及 mask 边界。",
+          "通过 profiler 确认实际 kernel 数与派发路径，记录工具插桩边界。",
+          "只对正确的代表 shape 采集多次计时，并与 SDPA 同口径比较。"
+        ],
+        "acceptance": ["数学参考、误差容限和 mask 契约清晰。", "包版本及确切支持组合有官方资料或运行证据。", "性能结果注明 implementation/backend，不将它推广为论文或版本普遍结论。"],
+        "limitations": "实验只能覆盖已安装 release、设备和 shape；FlashAttention 与 SDPA 的 backend 选择可能随版本变化。"
+      },
+      "exercises": [
+        {"question": "Lq=100、Bq=32 时 query 方向需要多少 tile？", "answer": "ceil(100/32)=4 个；最后一个 tile 只有 4 个有效 query。"},
+        {"question": "论文中某架构的 FA2 结果能否作为另一代 GPU 上的性能预期？", "answer": "不能直接外推。算法思想可参考，但实际 kernel 派发、硬件资源、驱动和 workload 都不同，需在目标设备重新验证。"}
+      ]
+    },
+    {
+      "id": "9.4",
+      "title": "FA3：异步 warp specialization、ping-pong、FP8",
+      "purpose": "理解 FlashAttention-3 针对 Hopper 的异步执行与低精度背景，避免将论文机制误写成跨代 API 保证。",
+      "sections": [
+        {
+          "heading": "9.4.1 异步流水与生产者/消费者分工",
+          "paragraphs": [
+            "FlashAttention-3 论文面向 Hopper GPU 讨论异步执行、warp specialization 和流水化等设计，以重叠数据搬运与计算；ping-pong 类组织让不同阶段交替处理 tile。它们依赖特定硬件能力、同步语义和资源安排，不能从一个示意图推断所有 GPU 或 package 路径都使用同一机制。",
+            "流水是否有效取决于阶段耗时、依赖、缓冲容量和同步开销。重叠不是把时间简单相加：下一块数据须可独立准备，缓冲区不能被生产者提前覆盖，消费者也需等待正确事件。检查 Nsight Systems 的时间线和目标工具支持的资源指标；插桩会影响观察，需注明。"
+          ],
+          "equations": [
+            {
+              "label": "理想两阶段流水下界",
+              "mathml": "<mrow><msub><mi>T</mi><mi>steady</mi></msub><mo>≥</mo><mi>max</mi><mo>(</mo><msub><mi>T</mi><mi>load</mi></msub><mo>,</mo><msub><mi>T</mi><mi>compute</mi></msub><mo>)</mo></mrow>",
+              "explanation": "仅在阶段可完全重叠、无额外同步/资源冲突且稳态条件成立时作为理想化下界；实际可能更慢。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c09-overview.svg",
+            "alt": "Load 与 compute 阶段以两个缓冲区交替 ping-pong，显示同步依赖和流水重叠条件。",
+            "caption": "异步流水的抽象示意；未描述 Hopper 指令细节或实测时间。"
+          },
+          "workedExamples": [
+            {
+              "title": "区分串行时间与理想流水下界",
+              "given": "假设单个 tile 的 load=4 个抽象时间单位、compute=5 个单位，忽略其他成本。",
+              "steps": [
+                "完全串行一轮的理想化耗时是 4+5=9 单位。",
+                "稳态完全重叠下界为 max(4,5)=5 单位。",
+                "这只是调度模型的算术，不表示真实 GPU 的 cycle 或 FlashAttention 性能。"
+              ],
+              "conclusion": "只有时间线和硬件/版本证据支持重叠时，才可把流水收益归因于实际 kernel。"
+            }
+          ]
+        },
+        {
+          "heading": "9.4.2 FP8 精度是算法与缩放契约",
+          "paragraphs": [
+            "低精度 attention 可能在适合的硬件上提升数据吞吐或减少传输，但输入量化、缩放粒度、累加精度与误差传播都影响可用性。FP8 不是单一精度：格式、动态范围、舍入与缩放策略需由实际代码和硬件文档确认。注意力 score 的误差可能经 softmax 放大或改变概率排序。",
+            "研究 FP8 路径时分别验证前向输出、梯度（如训练）、长序列和极端 logits，并与高精度参考比较误差分布及任务质量指标。论文描述的硬件特性、当前仓库支持表和本地 API 派发需要分开引用；若目标环境没有对应路径，应记录未支持，不能以低精度名字推定可运行。"
+          ],
+          "equations": [
+            {
+              "label": "一般量化/反量化关系",
+              "mathml": "<mrow><mi>x</mi><mo>≈</mo><mi>s</mi><mo>·</mo><mi>Q</mi><mo>(</mo><mfrac><mi>x</mi><mi>s</mi></mfrac><mo>)</mo></mrow>",
+              "explanation": "Q 是具体 FP8 格式及舍入规则的量化函数，s 是实现选定的 scale；公式不规定其格式、粒度或缩放算法。"
+            }
+          ],
+          "table": {
+            "caption": "核验 FA3/FP8 路径时区分的事实",
+            "headers": ["事实", "需要的证据", "不能替代"],
+            "rows": [
+              ["论文机制", "FlashAttention-3 论文与适用硬件讨论", "本地 package 当前支持"],
+              ["release 能力", "官方仓库文档、tag 和派发代码", "论文曾展示过该机制"],
+              ["精度行为", "格式、scale、累加和误差测试", "dtype 名称本身"],
+              ["性能表现", "目标 GPU 同边界样本", "其他架构上的图表"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 9D：分析异步路径与低精度验收边界",
+        "goal": "从论文/官方实现出发，确认目标 release 的实际路径，并把数值和流水证据分开。",
+        "setup": ["优先选用官方 FlashAttention 仓库注明适用的 Hopper 目标和 release。", "准备较高精度参考、误差工具及可用 Nsight Systems/Compute。"],
+        "steps": [
+          "记录论文的机制描述与目标 GPU 条件，不将机制假设为当前安装路径。",
+          "检查当前 package 的版本、后端派发和 FP8 API/支持说明。",
+          "对低精度与参考路径运行短/长序列及极端值正确性和误差测试。",
+          "采集时间线，查明 load/compute 是否存在可观察的重叠和同步等待。",
+          "将编译支持、数值通过、时间线证据和性能测量分别报告。"
+        ],
+        "acceptance": ["所有版本和架构条件明确，未验证组合明确标注。", "FP8 格式/缩放/累加与误差指标有记录。", "异步重叠结论由时间线支持，且未把理想模型当实测。"],
+        "limitations": "论文中的架构优化不意味着相同机制适用于其他代际；工具指标和可见事件随设备、驱动及 profiler release 变化。"
+      },
+      "exercises": [
+        {"question": "若 load=7、compute=5 个抽象单位，理想完全重叠下界是多少？", "answer": "max(7,5)=7 个单位。实际还可能有同步、资源冲突、启动和流水填充/排空开销。"},
+        {"question": "当前 GPU 不支持仓库说明中的 FP8 路径，但论文报告了 FP8 结果，如何表述？", "answer": "说明论文在其适用硬件上的结果；本地组合未支持/未验证。不能把论文性能数字当作本机预期。"}
+      ]
+    },
+    {
+      "id": "9.5",
+      "title": "FA4 与 Blackwell 代际的重写逻辑",
+      "purpose": "以版本审慎的方式理解新硬件代际可能要求重新组织 kernel，并避免杜撰 FA4 的普遍语义或支持。",
+      "sections": [
+        {
+          "heading": "9.5.1 新架构变化要求重新检查瓶颈",
+          "paragraphs": [
+            "GPU 代际更替可能改变矩阵运算能力、存储层级、同步/异步原语、数据类型和执行资源。旧 kernel 中的 tile、流水阶段或 warp 分工未必映射到新代际的最佳路径；重写的依据应是硬件 programming guide、项目源码和实测瓶颈，而不是仅从产品名称推演。",
+            "“FA4”是版本/项目脉络中的标签，不能在缺少具体官方 release 资料时臆造固定算法、API、支持列表或性能数字。检查 FlashAttention 官方仓库对应 tag/文档、Blackwell 官方架构资料及代码中的设备条件；把尚未发布或未验证的描述明确标记为未知。"
+          ],
+          "equations": [
+            {
+              "label": "跨代支持记录元组",
+              "mathml": "<mrow><mi>V</mi><mo>=</mo><mo>(</mo><mi>FA release</mi><mo>,</mo><mi>GPU architecture</mi><mo>,</mo><mi>framework</mi><mo>,</mo><mi>dtype</mi><mo>,</mo><mi>shape</mi><mo>)</mo></mrow>",
+              "explanation": "性能与可用性观察应绑定完整组合，不应压缩为“FA4 支持 Blackwell”这样的无条件断言。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c09-overview.svg",
+            "alt": "跨 GPU 代际的 attention kernel 评估流程：核对官方 release、硬件特性、编译派发、数值与性能。",
+            "caption": "版本核验流程示意，不宣称特定 FA4 内部算法或测量结果。"
+          },
+          "workedExamples": [
+            {
+              "title": "一个支持矩阵的组合计数",
+              "given": "假设实验涉及 2 个 GPU 架构、3 种 dtype 和 4 种 shape，先不计 framework/release 维度。",
+              "steps": [
+                "候选环境组合数为 2·3·4=24。",
+                "每个组合需标记 supported、failed、not available 或 not tested，而不能把未执行视为通过。",
+                "增加一个软件 release 维度后，若各有两个版本，组合将扩展为 48。"
+              ],
+              "conclusion": "这是测试矩阵规模演示，不是 FlashAttention 支持数量或性能数据。"
+            }
+          ]
+        },
+        {
+          "heading": "9.5.2 适配与性能回归的验证顺序",
+          "paragraphs": [
+            "在新架构部署时，先确认工具链和 package 可构建，再检查 forward/backward 语义、mask、dtype 和误差，最后对生产 shape 做性能扫描。若仓库为某架构提供专用 kernel，应验证本地 dispatch 确实进入该实现；仅安装最新包不保证对应路径自动启用。",
+            "对比旧实现时控制 GPU 时钟/负载、框架版本和输入布局；如无法保持相同环境，标记为跨环境观察而非严格加速比。对比吞吐、端到端延迟、数值和资源，不引用未在本机运行的 benchmark。使用 Nsight 工具时注明支持指标及插桩干扰。"
+          ],
+          "equations": [
+            {
+              "label": "相同环境下加速比",
+              "mathml": "<mrow><mi>S</mi><mo>=</mo><mfrac><msub><mi>T</mi><mi>baseline</mi></msub><msub><mi>T</mi><mi>candidate</mi></msub></mfrac></mrow>",
+              "explanation": "S 大于 1 才表示候选时间更短；仅在同一 shape、设备状态和计时边界下可解释为对照加速比。"
+            }
+          ],
+          "table": {
+            "caption": "新代际迁移风险表",
+            "headers": ["风险", "验证证据", "保守结论"],
+            "rows": [
+              ["构建/dispatch", "官方支持、编译日志、实际 kernel 名称", "未确认时标为未验证"],
+              ["数值", "独立 oracle、长序列和误差分布", "说明精度/容差而非逐位假设"],
+              ["性能", "同硬件同版本同边界的原始样本", "不迁移其他架构 benchmark"],
+              ["维护", "版本矩阵、fallback 与回归", "限定部署支持范围"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 9E：对新代际路径做 release-specific 验收",
+        "goal": "在可用设备上核实官方提供的候选 attention 路径，不预设 FA4 API 或性能结论。",
+        "setup": ["仅采用 FlashAttention 仓库及 NVIDIA 官方当前资料明确支持的环境。", "记录 GPU 完整型号、驱动、CUDA、PyTorch、package tag/commit。"],
+        "steps": [
+          "从官方项目文档确认目标架构和 feature 的发布状态。",
+          "运行最小 import/build 与一组有参考结果的注意力调用。",
+          "确认实际派发 kernel/后端，并覆盖至少一个边界 mask 与低精度测试。",
+          "对同设备同边界 baseline/candidate 采集重复样本及系统时间线。",
+          "把未支持、构建失败、未测与通过的组合分列，避免空白被解读为兼容。"
+        ],
+        "acceptance": ["每项支持结论都有官方或本地运行证据。", "数值与 mask 语义通过目标应用的容差门。", "性能数据可复算并绑定设备、版本、shape 和计时边界。"],
+        "limitations": "若没有目标 Blackwell 设备或正式可用的软件组合，只能做资料核验和静态审查，不能宣称 FA4 本地可运行或更快。"
+      },
+      "exercises": [
+        {"question": "某论文在 Blackwell 上给出结果，本地使用不同 FA release 和不同 GPU，能否算出严格加速比？", "answer": "不能，因为硬件、软件和路径不匹配。可将论文结果作为背景引用，严格对照需在本地相同环境中运行 baseline 与 candidate。"},
+        {"question": "一条新代际专用 kernel 编译成功但未验证数值，项目状态应写什么？", "answer": "编译已验证、数值未验证，不能写成算子支持完整或可部署。后续须通过语义/误差与部署门。"}
+      ]
+    },
+    {
+      "id": "9.6",
+      "title": "Decode 阶段：Flash-Decoding、split-KV",
+      "purpose": "理解 decode 的单 query 行并行不足，以及沿 KV 维拆分后如何合并归一化状态。",
+      "sections": [
+        {
+          "heading": "9.6.1 单 token query 的并行挑战",
+          "paragraphs": [
+            "自回归 decode 每一步常有很短的 query 轴（常见单 token），但 key/value cache 随上下文增长。若仅按 query 行分配工作，batch 小、头数有限时可供并行的独立行数少；读取长 KV 既增加带宽压力，也可能使 GPU 不能充分利用。",
+            "Flash-Decoding 一类方法通过沿 KV 序列分块并行计算部分结果，再对分块的 softmax 状态做稳定合并。拆分会引入 partial output、统计量和合并工作；分块数过少并行性不足，过多则增加调度/临时状态开销。选择应绑定 batch、头数、上下文和目标 backend。"
+          ],
+          "equations": [
+            {
+              "label": "Decode 的 query/key 主工作量",
+              "mathml": "<mrow><mi>F</mi><mo>≈</mo><mn>2</mn><msub><mi>L</mi><mi>k</mi></msub><mi>d</mi><mo>+</mo><mn>2</mn><msub><mi>L</mi><mi>k</mi></msub><msub><mi>d</mi><mi>v</mi></msub></mrow>",
+              "explanation": "按单 query、稠密 score 与 value 乘法计数；未计 softmax、cache 读取事务、batch/heads 乘数。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c09-overview.svg",
+            "alt": "长 KV 轴拆成多个 split，每个 split 产生局部稳定 softmax 状态，最后跨 split 合并。",
+            "caption": "split-KV 并行概念示意；具体切分及中间存储依实现而异。"
+          },
+          "workedExamples": [
+            {
+              "title": "按 1024 token 切分 4096-token KV",
+              "given": "Lk=4096，split chunk=1024，单 query；只计逻辑 KV 分区。",
+              "steps": [
+                "split 数为 ceil(4096/1024)=4。",
+                "每个 split 独立产生局部 max、分母与加权输出等合并状态。",
+                "最终需要把 4 个状态按共同最大值重新缩放并合并。"
+              ],
+              "conclusion": "分块数量是并行结构推导，不说明实测加速；部分结果内存和合并代价也需计入。"
+            }
+          ]
+        },
+        {
+          "heading": "9.6.2 Split 数与服务负载的权衡",
+          "paragraphs": [
+            "split-KV 适用于特定并行不足场景，不是所有 decode 都必须启用。batch 增大或 query/头的并行度充足时，拆分可能带来不必要的 partial 状态；上下文变长、batch 很小时，增加 KV 分区则可能提供更多工作项。实际 package/backend 有自己的派发逻辑，不能假设可由用户任意设置。",
+            "服务层面还要考虑连续批处理、不同请求上下文长度、KV 复用和调度。平均上下文长度不能代表尾部最慢请求；测量应包含代表性的 batch 与长度分布，并同时报告单 token latency、吞吐和尾延迟。通过 Nsight Systems 观察 split 与合并 kernel 是否占据关键路径。"
+          ],
+          "equations": [
+            {
+              "label": "拆分块数",
+              "mathml": "<mrow><mi>S</mi><mo>=</mo><mo>⌈</mo><mfrac><msub><mi>L</mi><mi>k</mi></msub><msub><mi>B</mi><mi>split</mi></msub></mfrac><mo>⌉</mo></mrow>",
+              "explanation": "仅表示逻辑分区数；后端实际可选配置、分派及有效并行度以当前实现为准。"
+            }
+          ],
+          "table": {
+            "caption": "Split-KV 候选诊断",
+            "headers": ["负载现象", "可检验假设", "需同时观察"],
+            "rows": [
+              ["小 batch、长上下文", "按 KV 拆分可能增加并行工作", "partial 合并开销、带宽和 latency"],
+              ["大 batch、短上下文", "现有行并行可能已充足", "拆分是否增加无效启动"],
+              ["吞吐上升、单 token 变慢", "并行/调度产生权衡", "batching、排队和 P99"],
+              ["仅某 backend 改变", "派发策略不同", "实际 kernel 路径与 release"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 9F：比较 decode KV 切分路径",
+        "goal": "通过实际可用实现或教学参考，比较不同上下文/batch 下 split 状态、单步时间与合并成本。",
+        "setup": ["准备单 token query、不同 KV 长度与独立 attention reference。", "记录 Flash-Decoding/FlashAttention package 版本及官方 API 支持范围。"],
+        "steps": [
+          "用短上下文手算分区和 online softmax 合并结果。",
+          "测试小 batch/长 KV 与大 batch/短 KV 两类负载。",
+          "比较 split 与非 split 路径的输出误差、临时状态及合并结果。",
+          "在相同服务计时边界采集 token 延迟和吞吐样本。",
+          "检查系统时间线，确认 split/merge 实际执行并分析尾延迟变化。"
+        ],
+        "acceptance": ["每种配置输出均与参考在约定容差内一致。", "split 数、backend、上下文和 batch 可复现。", "同时报告分块收益假设与 partial/merge 成本，不外推到其他服务负载。"],
+        "limitations": "某个 Flash-Decoding API 或 split 策略的可用性取决于 release、硬件和调用入口；实验不能假设所有安装包公开相同选项。"
+      },
+      "exercises": [
+        {"question": "Lk=5000、chunk=1536，需要几个 KV split？", "answer": "ceil(5000/1536)=4；最后一个 split 有 5000−3·1536=392 个有效位置。"},
+        {"question": "为什么增加 split 数不保证 decode latency 下降？", "answer": "更多 split 可增加并行机会，也增加 partial 状态、合并、调度和临时读写；要在目标 batch/context 与 backend 上测端到端延迟。"}
+      ]
+    },
+    {
+      "id": "9.7",
+      "title": "GQA / MQA / MLA 的算子差异与 KV 布局",
+      "purpose": "比较多查询头组织方式及潜在 KV 容量变化，说明 MLA 是不同的潜变量压缩机制而非简单头数设置。",
+      "sections": [
+        {
+          "heading": "9.7.1 GQA 与 MQA 共享 key/value heads",
+          "paragraphs": [
+            "Multi-Query Attention 使用多个 query heads 共享一组 key/value heads；Grouped-Query Attention 将 query heads 分组并让组内共享 KV。两者降低 KV cache 中头维容量的潜力，但 query heads 仍需各自计算注意力。实现需要定义 Hq 与 Hkv 的映射、KV 张量布局、广播/索引和缓存更新语义。",
+            "GQA/MQA 的实际收益取决于模型结构、batch、上下文和内存访问。共享 KV 可能减少存储和读取，但 head 映射、并行分配及 kernel 的数据复用决定真实事务。检查加载权重模型的配置和 runtime cache 格式，不能只按头数比推断吞吐或加速比。"
+          ],
+          "equations": [
+            {
+              "label": "GQA 每组 query heads 数",
+              "mathml": "<mrow><mi>g</mi><mo>=</mo><mfrac><msub><mi>H</mi><mi>q</mi></msub><msub><mi>H</mi><mi>kv</mi></msub></mfrac></mrow>",
+              "explanation": "该式假设 Hq 可整除 Hkv 且均为正整数；特定模型结构需查模型配置。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c09-overview.svg",
+            "alt": "GQA 中多个 query heads 分组并共享一个 KV head；MQA 将所有 query heads 映射到同一 KV 组。",
+            "caption": "头映射的简化示意；真实布局和批处理维度由模型及 runtime 定义。"
+          },
+          "workedExamples": [
+            {
+              "title": "32 个 query heads 与 8 个 KV heads",
+              "given": "假设 Hq=32、Hkv=8，均匀分组且不计 head dimension/序列。",
+              "steps": [
+                "每组 query heads 数 g=32/8=4。",
+                "每个 KV head 被同组 4 个 query heads 使用。",
+                "相对每个 query head 独立保存一份同大小 KV，头轴条目数为 8/32=1/4。"
+              ],
+              "conclusion": "最后一项仅比较同 head dimension 下的逻辑头轴容量，不包括 cache layout、其他元数据和实际带宽。"
+            }
+          ]
+        },
+        {
+          "heading": "9.7.2 MLA 的 latent cache 与接口约束",
+          "paragraphs": [
+            "Multi-head Latent Attention 通过模型设计中的低维 latent 表示压缩/重组织 KV 信息，并与位置编码路径等结构共同定义；它不是简单把 Hkv 从多改成一。MLA kernel 必须忠实于具体模型的投影、latent 解码、位置编码和精度语义。实现与论文版本不同的模型变体时，不能只复用名称。",
+            "KV cache 优化需要同时核对存储形状、每 token 字节数、更新索引和 attention 读取路径。MLA 可能把解码计算从 cache 读取转到 latent 投影/变换，真实权衡依工作负载和实现。使用模型官方配置/源码作为来源，测试 cache 写入与连续多步 decode，而不只测一次前向。"
+          ],
+          "equations": [
+            {
+              "label": "逻辑 KV cache 容量近似",
+              "mathml": "<mrow><mi>C</mi><mo>=</mo><mi>B</mi><mo>·</mo><mi>L</mi><mo>·</mo><msub><mi>H</mi><mi>kv</mi></msub><mo>·</mo><mo>(</mo><mi>d</mi><mo>+</mo><msub><mi>d</mi><mi>v</mi></msub><mo>)</mo><mo>·</mo><mi>b</mi></mrow>",
+              "explanation": "假设 K 与 V 均按稠密头向量存储，b 为 bytes/元素；MLA latent cache 不能直接套用此式，需用其实际表示尺寸。"
+            }
+          ],
+          "table": {
+            "caption": "头结构与缓存实现关注点",
+            "headers": ["结构", "逻辑映射", "实施时核对"],
+            "rows": [
+              ["MHA", "每个 query head 对应自己的 K/V", "头轴 cache 和注意力 layout"],
+              ["GQA", "query head 分组共享 KV", "组映射及 cache broadcast/read reuse"],
+              ["MQA", "全部 query head 共用一组 KV", "跨 query head 的并行与读取"],
+              ["MLA", "模型定义的 latent cache 路径", "latent 维度、投影、位置编码和更新"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 9G：计算头映射与 KV cache 逻辑容量",
+        "goal": "比较 MHA/GQA/MQA 头轴存储，并为具体 MLA 模型从源码/配置重建实际 cache 结构。",
+        "setup": ["选择公开模型配置或小型合成参数，记录模型来源及版本。", "固定 dtype、batch、context length 与 K/V/latent 布局。"],
+        "steps": [
+          "从配置提取 Hq、Hkv、d、dv 并验证 GQA 分组是否整除。",
+          "按 bytes/element 计算逻辑 KV 容量，并标注未计入的 block/metadata 开销。",
+          "对 MLA 查模型官方实现/配置，逐项记录 cache latent 与位置编码分量。",
+          "运行多步 decode，验证 cache 更新地址和输出与模型参考一致。",
+          "通过 profiler 检查实际读写路径，不由逻辑容量直接宣称带宽收益。"
+        ],
+        "acceptance": ["头映射与模型源码配置一致，容量公式单位为 bytes。", "多步 cache 更新和 attention 输出正确。", "MLA 路径不套用 GQA/MQA 的简化公式，未验证信息单独注明。"],
+        "limitations": "模型架构和 cache 格式可能由特定 serving runtime 改写；模型配置、权重版本和运行时实现必须对应。"
+      },
+      "exercises": [
+        {"question": "Hq=24、Hkv=6、每头 d=dv=128、FP16、B=2、L=4096，稠密 K/V 逻辑容量是多少？", "answer": "元素数=2·4096·6·(128+128)=12,582,912；FP16 每元素 2 bytes，容量=25,165,824 bytes=24 MiB。未计元数据和分块碎片。"},
+        {"question": "若 Hq=24、Hkv=5，能否直接用 g=Hq/Hkv 表示均匀 GQA 分组？", "answer": "不能，24/5 非整数。需核对具体模型是否允许非均匀映射或该配置本身非法，不能假定均匀分组。"}
+      ]
+    },
+    {
+      "id": "9.8",
+      "title": "稀疏与线性注意力算子",
+      "purpose": "区分显式稀疏访问模式与线性注意力的代数重排/近似特征，不把两者统称为同一类 kernel。",
+      "sections": [
+        {
+          "heading": "9.8.1 稀疏 attention 的结构与跳过成本",
+          "paragraphs": [
+            "稀疏 attention 通过局部窗口、块稀疏或全局 token 等结构限制允许的 query-key 连接。理论有效连接减少，不自动意味着硬件工作同比减少：索引和 block metadata、非合并访问、负载不均、稀疏块粒度与调度成本都可能抵消收益。",
+            "在选择稀疏模式前要确认模型定义允许该连接集合；它可能改变模型行为而不只是实现加速。kernel 需要表达稀疏布局和边界，并测试空块、最后一个部分块和极端稀疏度。长序列上观察有效乘加、实际内存事务和端到端质量，不能只比较逻辑非零数。"
+          ],
+          "equations": [
+            {
+              "label": "局部窗口的连接数（非因果内部位置）",
+              "mathml": "<mrow><msub><mi>n</mi><mi>links</mi></msub><mo>≈</mo><mi>L</mi><mo>·</mo><mo>(</mo><mn>2</mn><mi>w</mi><mo>+</mo><mn>1</mn><mo>)</mo></mrow>",
+              "explanation": "假设每个位置连接左右 w 个邻居且忽略边界截断；因果窗口、全局 token 等模式需要另算。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c09-overview.svg",
+            "alt": "注意力连接矩阵显示局部带状稀疏模式，并与完整稠密矩阵对照。",
+            "caption": "非因果局部窗口的概念图，不代表具体模型的稀疏 mask。"
+          },
+          "workedExamples": [
+            {
+              "title": "局部窗口连接规模估算",
+              "given": "L=1000、非因果窗口半径 w=4；忽略序列两端截断。",
+              "steps": [
+                "每个 query 理想连接数约为 2w+1=9。",
+                "总连接数约为 1000·9=9000。",
+                "稠密矩阵有 1000²=1,000,000 个连接；逻辑连接比例约 0.9%。"
+              ],
+              "conclusion": "该比例描述数学 mask 的非零连接规模，不等于真实执行时间或流量减少比例。"
+            }
+          ]
+        },
+        {
+          "heading": "9.8.2 线性注意力的重排与近似边界",
+          "paragraphs": [
+            "部分线性注意力方法利用核特征映射或关联律，把原先按 query-key 对构造的计算重排为先累计 K/V 统计再乘 Q，从而在特定假设下避免显式 L×L 中间量。具体方法可能是精确重排某个核化定义，也可能对 softmax attention 作近似；名称相近的方法不能混为等价。",
+            "可结合 Longformer 等结构化稀疏方法和 Performer 等核化近似论文理解不同路线，但需要核对每篇工作的模型假设。比较时使用相同任务质量、上下文长度、吞吐和显存约束；线性复杂度不是低延迟的保证，短序列下额外映射/归约成本也可能不划算。"
+          ],
+          "equations": [
+            {
+              "label": "核化形式的关联重排",
+              "mathml": "<mrow><mi>Φ</mi><mo>(</mo><mi>Q</mi><mo>)</mo><mo>(</mo><mi>Φ</mi><mo>(</mo><mi>K</mi><mo>)</mo><msup><mi></mi><mi>T</mi></msup><mi>V</mi><mo>)</mo></mrow>",
+              "explanation": "这是特征映射核化注意力的抽象形态；Φ 与归一化方式由具体方法定义，不保证等价于标准 softmax attention。"
+            }
+          ],
+          "table": {
+            "caption": "稀疏与线性路线的差异",
+            "headers": ["路线", "减少什么", "主要风险"],
+            "rows": [
+              ["块/局部稀疏", "被允许的 query-key 对", "稀疏访问不规则和模式改变"],
+              ["核化/线性重排", "显式二次序列对计算", "对标准 softmax 的近似误差"],
+              ["分块 exact attention", "中间矩阵 IO/物化", "通常仍计算定义中的密集连接"],
+              ["混合结构", "依模式组合不同连接", "路由、metadata 与负载平衡"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 9H：比较一个局部稀疏模式与稠密参考",
+        "goal": "验证稀疏 mask 的定义和有效连接数，区分算法变化与执行优化。",
+        "setup": ["选择明确的非因果窗口/块稀疏规则，构建小型稠密 oracle。", "记录窗口边界、全局 token 与序列长度约定。"],
+        "steps": [
+          "用手算小矩阵生成允许连接集合和预期输出。",
+          "测试序列两端、窗口跨块边界及空连接行。",
+          "分别报告有效连接数、数学定义与稀疏 kernel 实际执行路径。",
+          "比较稠密参考与稀疏结果，明确此比较是同一 mask 语义还是模型近似。",
+          "若测设备性能，使用多个长度和稀疏度，并检查 metadata/不规则访问成本。"
+        ],
+        "acceptance": ["稀疏连接集合逐项匹配定义，边界测试通过。", "输出误差与模型是否改变单独说明。", "没有将稀疏度比例直接当作速度提升。"],
+        "limitations": "合成窗口不代表论文模型质量或所有稀疏格式的效率；具体 sparse backend 支持需查当前项目版本。"
+      },
+      "exercises": [
+        {"question": "L=10000、非因果窗口半径 w=8，忽略边缘截断，估算连接数与稠密矩阵的连接比例。", "answer": "连接数约 10000·17=170000；稠密连接数 10^8，比例约 0.17%。该比例不代表运行时间比例。"},
+        {"question": "一个线性注意力公式复杂度为 O(L)，是否能据此断言它和标准 softmax attention 结果等价？", "answer": "不能。复杂度说明不决定函数定义；需检查所用特征映射/近似假设，并对任务质量和数值误差进行验证。"}
+      ]
+    },
+    {
+      "id": "9.9",
+      "title": "Paged Attention 与 KV cache 管理",
+      "purpose": "理解分页 KV 的逻辑到物理映射、内部碎片与 serving 访问，不将 paged storage 等同于单一 attention kernel。",
+      "sections": [
+        {
+          "heading": "9.9.1 逻辑 token block 到物理 page",
+          "paragraphs": [
+            "Paged KV 将每条序列的逻辑 token 位置按固定块划分，再通过 block table 映射到不必连续的物理 cache block。这样可在请求增长时按块分配和回收，减少连续大块预留的要求；attention kernel 需要根据页表定位 K/V，并处理最后一个不完整块。",
+            "分页也会带来元数据读取、地址间接、块边界和分配器复杂度。page 大小影响内部碎片、页表长度和访问合并；具体 serving runtime 的 cache 组织与 kernel API 应查其官方文档。PagedAttention 论文提出的系统设计与现行项目实现细节不能直接互换。"
+          ],
+          "equations": [
+            {
+              "label": "逻辑 token 对应的页与页内偏移",
+              "mathml": "<mrow><mi>page</mi><mo>=</mo><mo>⌊</mo><mfrac><mi>t</mi><mi>P</mi></mfrac><mo>⌋</mo><mo>;</mo><mspace width=\"0.4em\"/><mi>offset</mi><mo>=</mo><mi>t</mi><mo>mod</mo><mi>P</mi></mrow>",
+              "explanation": "物理地址还需要通过 block table 将逻辑 page 映射到实际分配块。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c09-overview.svg",
+            "alt": "逻辑序列分为 token pages，通过 block table 映射到分散的物理 KV blocks，最后一块可能未满。",
+            "caption": "分页 cache 的逻辑/物理映射示意，非具体 vLLM 版本的内存布局。"
+          },
+          "workedExamples": [
+            {
+              "title": "1000-token 序列的 page 数和尾部空位",
+              "given": "每个逻辑 page 容纳 P=128 个 token；忽略额外对齐和元数据。",
+              "steps": [
+                "page 数为 ceil(1000/128)=8。",
+                "8 个 page 容量为 8·128=1024 token slots。",
+                "最后一块内部未用容量为 1024−1000=24 slots。"
+              ],
+              "conclusion": "24 是逻辑尾块 slack；真实 cache 容量还应考虑 KV 向量字节、page table、分配粒度和共享策略。"
+            }
+          ]
+        },
+        {
+          "heading": "9.9.2 cache 生命周期、共享与碎片",
+          "paragraphs": [
+            "服务系统按请求分配、增长、结束和回收 KV block；并发请求的上下文长度不同，物理 block 需要正确隔离且引用生命周期明确。prefix sharing 或 copy-on-write 属于 runtime 的进一步策略，不能从分页概念本身推断某系统一定支持。",
+            "评估 cache 效率时拆分有效 token bytes、每序列尾页碎片、空闲池、页表元数据与临时/共享块。若 kernel 访问非连续 page，需要观察真实事务合并和索引开销。报告显存峰值、可承载并发和 token throughput 时使用实际 serving runtime 的分配/回收数据，而不只算理论容量。"
+          ],
+          "equations": [
+            {
+              "label": "单序列 page 尾部 slack",
+              "mathml": "<mrow><mi>slack</mi><mo>=</mo><mo>(</mo><mo>⌈</mo><mfrac><mi>L</mi><mi>P</mi></mfrac><mo>⌉</mo><mo>·</mo><mi>P</mi><mo>)</mo><mo>−</mo><mi>L</mi></mrow>",
+              "explanation": "此式仅计算每条序列最后一个逻辑 page 的空 token slots，不含空闲池、元数据或分配器碎片。"
+            }
+          ],
+          "table": {
+            "caption": "Paged KV 诊断指标",
+            "headers": ["指标", "定义边界", "误读风险"],
+            "rows": [
+              ["有效 KV bytes", "实际占用 token 的 K/V 表示", "忽略 dtype 和 head 结构"],
+              ["尾页 slack", "已分配 page 中未用 token slots", "等同全部显存碎片"],
+              ["空闲 block pool", "runtime 可再分配块", "算作当前请求有效 cache"],
+              ["页表开销", "逻辑到物理 block 映射", "忽略索引读取成本"],
+              ["并发容量", "满足服务约束的并行请求数", "仅凭静态 KV 容量预测"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 9I：模拟 paged KV 分配和回收",
+        "goal": "构造小型 block table，验证逻辑 token 寻址、尾块 slack 和多请求隔离。",
+        "setup": ["实现简单 CPU block allocator 或使用目标 runtime 的公开诊断接口。", "选择 page size 与若干非整齐上下文长度。"],
+        "steps": [
+          "将每个逻辑 token 计算为逻辑页号和页内偏移，再通过表映射到物理块。",
+          "为两个以上请求分配不同物理块，检查逻辑地址不会串到其他请求。",
+          "计算各序列 page 数、尾块 slack 和活跃 token 的逻辑字节。",
+          "模拟请求结束和块回收，验证重复分配前旧引用已失效。",
+          "若测 GPU 路径，使用 runtime 官方支持方式检查 page table/访问并另行记录性能。"
+        ],
+        "acceptance": ["所有 token 地址映射到有效且属于对应请求的物理 block。", "尾页容量和 slack 算术可复算，元数据分开统计。", "分配/回收后无旧引用泄漏或跨请求污染。"],
+        "limitations": "CPU 模拟不验证 serving runtime 的并发安全、真实设备访问合并、prefix cache 或 allocator 实现。"
+      },
+      "exercises": [
+        {"question": "L=4097、P=256，需多少个 page，尾部 slack 有多少 token slots？", "answer": "ceil(4097/256)=17 页，容量 4352，slack=4352−4097=255 slots。"},
+        {"question": "page size 从 128 改为 256，能否仅凭尾页 slack 推断总显存一定变大？", "answer": "不能。尾页 slack 是单项，较大 page 会改变页表和分配行为；需在真实长度分布、KV bytes、allocator 和并发条件下整体测量。"}
+      ]
+    },
+    {
+      "id": "9.10",
+      "title": "Ragged / 变长 batch 与 padding 代价",
+      "purpose": "量化变长序列批处理中的 padding 浪费，区分 ragged 表示、cu-seqlens 等接口契约和实际 kernel 支持。",
+      "sections": [
+        {
+          "heading": "9.10.1 Padding 利用率与长度分布",
+          "paragraphs": [
+            "普通矩形 batch 常把每条序列补齐到 batch 内最大长度。attention 计算可能仍为 padded token 保留工作，即使 mask 屏蔽其结果；实际是否跳过取决于 backend。ragged/packed 表示用累计长度或分段元数据编码不同序列边界，可减少无效区域，但要求 kernel 正确处理序列起止与交叉边界。",
+            "用平均 token 数除以补齐容量可粗略描述利用率，但不能代替真实执行效率。长度倾斜、请求排队、block 分组、padding 到硬件友好对齐以及 split 策略都会影响总工作量。服务侧应记录长度分布和批组成，而不是只用平均长度跑 benchmark。"
+          ],
+          "equations": [
+            {
+              "label": "矩形 padding token 利用率",
+              "mathml": "<mrow><mi>η</mi><mo>=</mo><mfrac><mrow><munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>B</mi></munderover><msub><mi>L</mi><mi>i</mi></msub></mrow><mrow><mi>B</mi><mo>·</mo><msub><mi>L</mi><mi>max</mi></msub></mrow></mfrac></mrow>",
+              "explanation": "此处只计 token slot 利用率，不计 attention 的平方计算量、block rounding 或 kernel 跳过行为。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c09-overview.svg",
+            "alt": "三条不同长度序列在矩形 padding batch 中有空白区域；packed/ragged 布局以累计边界串接有效 token。",
+            "caption": "变长 batch 表示示意；具体接口和 kernel mask 约定取决于库版本。"
+          },
+          "workedExamples": [
+            {
+              "title": "长度 10、20、30 的三条序列",
+              "given": "batch 内三条有效长度分别为 10、20、30；补齐到最大长度 30。",
+              "steps": [
+                "有效 token 总数为 10+20+30=60。",
+                "矩形 slot 总数为 3·30=90。",
+                "token 利用率为 60/90=2/3≈66.7%，无效 padding slots 为 30。"
+              ],
+              "conclusion": "这是 token slot 利用率；若 attention 复杂度随长度平方，实际算力浪费不能直接用 33.3% 代替。"
+            }
+          ]
+        },
+        {
+          "heading": "9.10.2 Ragged 边界元数据和数值正确性",
+          "paragraphs": [
+            "常见 packed 表示使用 concatenated token arrays 加累计序列边界（例如某些 API 的 cumulative sequence lengths），使 kernel 能恢复每条序列的起止。变量命名、整数 dtype、是否包含起始零、最大序列长度以及 causal 位置语义均属于 API 契约；不得把某库的参数习惯当成所有 FlashAttention 版本相同。",
+            "测试至少覆盖空序列（若允许）、单 token、不同长度、最大长度边界、同一 batch 中的短/长序列及尾部不对齐。确保不同序列之间没有 score 泄漏；位置编码、causal offset 与 dropout（若训练）也需按原接口处理。测性能时比较同一序列集合下的矩形与 ragged 路径，并计入打包/解包成本。"
+          ],
+          "equations": [
+            {
+              "label": "累计长度边界",
+              "mathml": "<mrow><msub><mi>c</mi><mn>0</mn></msub><mo>=</mo><mn>0</mn><mo>;</mo><mspace width=\"0.4em\"/><msub><mi>c</mi><mi>i</mi></msub><mo>=</mo><munderover><mo>∑</mo><mrow><mi>j</mi><mo>=</mo><mn>1</mn></mrow><mi>i</mi></munderover><msub><mi>L</mi><mi>j</mi></msub></mrow>",
+              "explanation": "这是常见 packed 边界编码的数学示例；实际 API 是否使用该形式及其数据类型需查版本文档。"
+            }
+          ],
+          "table": {
+            "caption": "Ragged batch 的错误诊断",
+            "headers": ["症状", "可能原因", "验证"],
+            "rows": [
+              ["序列间输出串扰", "累计边界/索引错误", "单序列与联合 batch 输出比较"],
+              ["只在末序列错误", "末端 sentinel 或最大长度不符", "检查边界数组终值与总 token 数"],
+              ["causal 结果错位", "全局位置与序列局部位置混淆", "比较逐序列 position mask"],
+              ["速度未改善", "打包开销、backend 不跳过 padding", "剖析端到端时间线与实际 kernel"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 9J：同一变长序列集合的矩形与 ragged 对照",
+        "goal": "验证序列边界编码和 attention 输出，并以包含预处理的端到端边界比较两种组织方式。",
+        "setup": ["选择至少四种有效长度并固定 token 数据与模型配置。", "核对当前 FlashAttention/PyTorch backend 的变长 API 文档和约束。"],
+        "steps": [
+          "生成矩形 padded 输入和独立逐序列参考输出。",
+          "构造 packed token 数据与累计边界，逐项验证边界终值等于总 token 数。",
+          "比较每条序列 ragged 输出和单独运行结果，测试 mask/causal 语义。",
+          "记录 padding token 利用率、实际算力/内存计数和打包/解包开销。",
+          "对多组长度分布采样端到端时间与尾部结果，不只挑最不均匀的一组。"
+        ],
+        "acceptance": ["无跨序列读取/写入，边界数组合法且每条输出匹配参考。", "矩形与 ragged 使用相同模型语义和有效 token 集合。", "性能结论包括预处理成本、长度分布和 backend/version。"],
+        "limitations": "变长接口参数、支持 dtype 和 causal 约定随库版本变化；CPU 构造正确不能证明目标 GPU backend 支持该调用。"
+      },
+      "exercises": [
+        {"question": "序列长度为 [5,8,2,9]，总有效 token 数和累计边界数组分别是什么？", "answer": "总数 24；若采用起始零的累计编码，边界为 [0,5,13,15,24]。需核对实际 API 是否采用此约定。"},
+        {"question": "padding 利用率为 2/3，能否说 ragged attention 运行时间必定降低 1/3？", "answer": "不能。attention 工作量和 padding 跳过粒度并非 token slot 线性比例；打包、launch、边界处理和实际 backend 都影响时间。"}
+      ]
+    }
+  ],
+  "chapterProject": {
+    "title": "综合项目：构建可复现的 prefill/decode attention 评估报告",
+    "deliverables": [
+      "注意力数学与 workload 契约：B、heads、Lq/Lk、d/dv、mask、dtype 和误差阈值。",
+      "online softmax 推导与小尺寸 reference；说明分块状态、空块及重计算边界。",
+      "FA1/FA2/FA3/FA4 版本/论文脉络证据表，区分论文事实、release 支持和本地实测。",
+      "至少一组 prefill 与 decode 的同口径实现对照，附设备、framework、package、原始样本与 profiler 证据。",
+      "KV cache 结构报告：MHA/GQA/MQA 或 MLA 的头映射、容量单位、页表/碎片与更新正确性。",
+      "变长或稀疏路径评估：有效工作、质量/误差、实际 backend 和打包/metadata 成本。",
+      "部署结论：支持矩阵、未验证组合、数值门、性能限制和回退策略。"
+    ],
+    "rubric": [
+      ["数学与数值", "25%", "公式、mask、online 状态和误差边界准确。"],
+      ["版本与来源", "20%", "官方论文/仓库/硬件资料可追溯，release-specific 描述严谨。"],
+      ["测量", "25%", "prefill/decode、计时边界、原始样本和 profiler 证据完整。"],
+      ["KV/变长系统", "20%", "容量、分页、头映射及边界正确。"],
+      ["诚实性", "10%", "未测结果不冒充 benchmark，未知能力明确标注。"]
+    ]
+  },
+  "references": [
+    {"title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness", "url": "https://arxiv.org/abs/2205.14135", "use": "FlashAttention 的 IO-aware exact attention 算法与分析。"},
+    {"title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning", "url": "https://arxiv.org/abs/2307.08691", "use": "FA2 的并行划分、工作组织与算法讨论。"},
+    {"title": "FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision", "url": "https://arxiv.org/abs/2407.08608", "use": "面向 Hopper 的异步与低精度注意力研究；论文机制不替代 package 支持核验。"},
+    {"title": "Dao-AILab FlashAttention repository", "url": "https://github.com/Dao-AILab/flash-attention", "use": "官方实现、安装说明、release 与当前硬件/API 支持；按具体 tag 检查。"},
+    {"title": "PyTorch Scaled Dot Product Attention documentation", "url": "https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html", "use": "PyTorch SDPA 数学/API 语义与 backend 选择说明；内容随 PyTorch 版本更新。"},
+    {"title": "PagedAttention: Efficient Memory Management for Large Language Model Serving with PagedAttention", "url": "https://arxiv.org/abs/2309.06180", "use": "PagedAttention 与 KV cache 管理设计背景。"},
+    {"title": "vLLM documentation", "url": "https://docs.vllm.ai/", "use": "Serving runtime、KV cache 与调度实现文档；具体能力需按安装版本确认。"},
+    {"title": "DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model", "url": "https://arxiv.org/abs/2405.04434", "use": "Multi-head Latent Attention 的模型定义背景。"},
+    {"title": "Longformer: The Long-Document Transformer", "url": "https://arxiv.org/abs/2004.05150", "use": "局部/全局稀疏注意力结构背景。"},
+    {"title": "Rethinking Attention with Performers", "url": "https://arxiv.org/abs/2009.14794", "use": "核特征映射注意力与线性复杂度近似背景。"},
+    {"title": "NVIDIA Blackwell Architecture", "url": "https://www.nvidia.com/en-us/data-center/blackwell/", "use": "Blackwell 架构代际的官方资料；硬件特征不等于 FlashAttention release 支持。"},
+    {"title": "NVIDIA Nsight Compute Profiling Guide", "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html", "use": "GPU kernel 计数器与性能分析的使用边界。"},
+    {"title": "NVIDIA Nsight Systems User Guide", "url": "https://docs.nvidia.com/nsight-systems/UserGuide/index.html", "use": "系统级并发、同步与关键路径时间线。"}
+  ],
+  "editorialNote": "FA1–FA4 的名称不能替代 release、后端和设备条件。公式用于手算复核，所有数值示例均为教学假设，不是性能测量；实际 API、dtype、layout 与架构支持须查所用官方版本文档并在目标环境验证。"
+}

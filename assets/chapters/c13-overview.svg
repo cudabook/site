@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 390" role="img" aria-labelledby="title desc">
+  <title id="title">并行布局与集合通信语义</title>
+  <desc id="desc">多个 rank 持有张量分片，ReduceScatter 归约并分片，AllGather 汇集分片，AllToAll 按目的 rank 交换数据。图示逻辑语义，不规定 NCCL 内部算法。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#64748b"/></marker>
+    <style>
+      .rank{fill:#eff6ff;stroke:#2563eb;stroke-width:2;rx:10}.op{fill:#fff7ed;stroke:#ea580c;stroke-width:2;rx:12}
+      .out{fill:#ecfdf5;stroke:#059669;stroke-width:2;rx:10}.t{font:600 16px sans-serif;fill:#0f172a}
+      .s{font:14px sans-serif;fill:#334155}.a{stroke:#64748b;stroke-width:2.3;fill:none;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="960" height="390" fill="#fff"/>
+  <text x="30" y="34" class="t">Collective 按数据所有权定义；算法和物理路径需另行测量</text>
+  <text x="40" y="82" class="t">输入分片 / rank</text>
+  <rect x="40" y="101" width="110" height="58" class="rank"/><text x="95" y="136" text-anchor="middle" class="t">rank 0</text>
+  <rect x="40" y="178" width="110" height="58" class="rank"/><text x="95" y="213" text-anchor="middle" class="t">rank 1</text>
+  <rect x="40" y="255" width="110" height="58" class="rank"/><text x="95" y="290" text-anchor="middle" class="t">rank 2…P−1</text>
+  <rect x="250" y="150" width="180" height="78" class="op"/><text x="340" y="183" text-anchor="middle" class="t">ReduceScatter</text><text x="340" y="207" text-anchor="middle" class="s">归约后分片</text>
+  <rect x="510" y="150" width="170" height="78" class="op"/><text x="595" y="183" text-anchor="middle" class="t">AllGather</text><text x="595" y="207" text-anchor="middle" class="s">分片汇集</text>
+  <rect x="756" y="150" width="160" height="78" class="op"/><text x="836" y="183" text-anchor="middle" class="t">AllToAll</text><text x="836" y="207" text-anchor="middle" class="s">目的 rank 交换</text>
+  <path d="M150 130 C193 130 204 171 242 171" class="a"/><path d="M150 207 H242" class="a"/><path d="M150 284 C193 284 204 207 242 207" class="a"/>
+  <path d="M430 189 H502" class="a"/><path d="M680 189 H748" class="a"/>
+  <rect x="510" y="267" width="170" height="46" class="out"/><text x="595" y="296" text-anchor="middle" class="s">rank 各得完整拼接</text>
+  <path d="M595 228 V259" class="a"/>
+  <text x="34" y="352" class="s">每 rank payload、发送/接收字节、dtype、rank 映射及拓扑必须明确。</text>
+</svg>

@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" role="img" aria-labelledby="title desc">
+  <title id="title">GPU 编译器与中间表示分析路径</title>
+  <desc id="desc">展示 CUDA 源码到 PTX、SASS、fatbinary 与设备执行的流程；下方说明 ptxas 资源报告、occupancy、指令发射及 tile IR 与不同厂商工具链的核验边界。</desc>
+  <defs>
+    <linearGradient id="bg" x2="0" y2="1"><stop stop-color="#f8fbff"/><stop offset="1" stop-color="#eaf1fa"/></linearGradient>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0 0L10 5 0 10z" fill="#466a91"/></marker>
+    <style>
+      text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;fill:#17324d}.h{font-size:25px;font-weight:700}
+      .label{font-size:18px;font-weight:650}.small{font-size:15px;fill:#50677d}
+      .box{fill:#fff;stroke:#6685a5;stroke-width:2;rx:12}.blue{fill:#dcecff;stroke:#3673ad;stroke-width:2;rx:12}
+      .gold{fill:#fff0d6;stroke:#c58a27;stroke-width:2;rx:12}.green{fill:#e2f4e9;stroke:#4e9262;stroke-width:2;rx:12}
+      .arrow{stroke:#466a91;stroke-width:3;fill:none;marker-end:url(#arrow)}.dash{stroke:#7290ad;stroke-width:2;fill:none;stroke-dasharray:8 7;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="1280" height="720" fill="url(#bg)"/>
+  <text x="54" y="52" class="h">从高层表达下降到目标设备</text>
+  <text x="54" y="82" class="small">工具链产物回答不同问题；具体阶段和目标依 CUDA/厂商版本与构建配置</text>
+  <rect x="55" y="120" width="210" height="95" class="blue"/><text x="100" y="157" class="label">CUDA C++</text><text x="80" y="186" class="small">算法与模板源码</text>
+  <rect x="330" y="120" width="210" height="95" class="box"/><text x="401" y="157" class="label">PTX</text><text x="357" y="186" class="small">虚拟 ISA / IR 层</text>
+  <rect x="605" y="120" width="210" height="95" class="gold"/><text x="680" y="157" class="label">SASS</text><text x="640" y="186" class="small">目标机器指令</text>
+  <rect x="880" y="120" width="170" height="95" class="box"/><text x="916" y="157" class="label">fatbinary</text><text x="898" y="186" class="small">多目标映像</text>
+  <rect x="1100" y="120" width="145" height="95" class="green"/><text x="1120" y="157" class="label">GPU</text><text x="1115" y="186" class="small">实际执行</text>
+  <path d="M265 167H322M540 167H597M815 167H872M1050 167H1092" class="arrow"/>
+  <path d="M530 220C640 280 900 280 960 222" class="dash"/>
+  <text x="642" y="264" class="small">PTX 可能由驱动 JIT（需兼容目标与版本）</text>
+  <text x="55" y="320" class="h">编译资源与动态执行证据</text>
+  <rect x="60" y="350" width="260" height="124" class="box"/>
+  <text x="88" y="383" class="label">ptxas 资源报告</text><text x="87" y="412" class="small">寄存器 / CTA</text><text x="87" y="439" class="small">shared memory / spill</text>
+  <rect x="390" y="350" width="260" height="124" class="gold"/>
+  <text x="420" y="383" class="label">驻留约束模型</text><text x="420" y="412" class="small">寄存器与分配粒度</text><text x="420" y="439" class="small">warp / block / smem 上限</text>
+  <rect x="720" y="350" width="250" height="124" class="blue"/>
+  <text x="755" y="383" class="label">SASS 检查</text><text x="748" y="412" class="small">指令类别与依赖</text><text x="748" y="439" class="small">矩阵路径 / 访存</text>
+  <rect x="1030" y="350" width="195" height="124" class="green"/>
+  <text x="1050" y="383" class="label">Profiler + 时间</text><text x="1053" y="412" class="small">动态指标</text><text x="1053" y="439" class="small">实际耗时 / trace</text>
+  <path d="M320 412H382M650 412H712M970 412H1022" class="arrow"/>
+  <text x="55" y="530" class="h">抽象层与兼容性边界</text>
+  <rect x="60" y="556" width="330" height="92" class="blue"/><text x="86" y="591" class="label">Tile 级 IR / CuTe</text><text x="86" y="620" class="small">tile、layout、线程映射与流水抽象</text>
+  <rect x="470" y="556" width="330" height="92" class="box"/><text x="495" y="591" class="label">目标编译器 / 库</text><text x="495" y="620" class="small">版本、设备、指令与资源约束</text>
+  <rect x="880" y="556" width="345" height="92" class="gold"/><text x="905" y="591" class="label">异构厂商工具链</text><text x="905" y="620" class="small">官方支持矩阵 + exact version 实测</text>
+  <path d="M390 602H462M800 602H872" class="dash"/>
+  <text x="55" y="695" class="small">反汇编和资源数字只产生假设；性能归因还需目标设备动态计数器、计时及正确性测试。</text>
+</svg>

@@ -1,0 +1,721 @@
+{
+  "schemaVersion": 1,
+  "chapterId": "c18",
+  "title": "Stream、Graph 与显存",
+  "subtitle": "把异步执行、静态 CUDA Graph 回放和缓存分配器纳入统一时间线，避免用错误计时解释性能或 OOM。",
+  "estimatedStudyHours": 6,
+  "readingGuide": "先建立 host/device 时间边界，再读 CUDA Graph 的 capture 约束；随后区分 allocated、reserved 与设备使用量，最后用峰值账本和定位顺序分析 OOM。CUDA Graph 的可捕获操作、内存池和 RNG 行为依赖 PyTorch/CUDA 版本及具体 API，练习时以 PyTorch 2.7 文档和目标 CUDA 运行时为准。",
+  "outcomes": [
+    "解释 CPU 异步提交、CUDA stream 顺序和设备完成之间的差异，并选择匹配的问题计时。",
+    "列出 CUDA Graph capture 与 replay 的静态地址、预热、同步和动态控制约束。",
+    "区分 allocated、reserved、峰值和设备总占用，解释缓存不等于泄漏。",
+    "建立单位一致且避免重复计数的峰值显存估算，再用实测校准。",
+    "按可证伪顺序区分 live tensor、暂存区、碎片、其他进程和 graph pool 等 OOM 来源。"
+  ],
+  "prerequisites": [
+    "理解 CUDA kernel launch 异步性、stream 与 event 基本语义。",
+    "会用 PyTorch CUDA 张量并知道 GPU 内存与张量生命周期的关系。",
+    "理解 CPU wall-clock 与设备时间可能不同；建议完成 c03 的事件和计时内容。"
+  ],
+  "roadmap": [
+    [
+      "1 · 时间",
+      "区分 CPU 提交、stream 顺序和设备完成。"
+    ],
+    [
+      "2 · 捕获",
+      "理解静态地址、capture/replay 与支持范围。"
+    ],
+    [
+      "3 · 分配",
+      "分别观测 allocated、reserved 与设备总占用。"
+    ],
+    [
+      "4 · 预算",
+      "估算同时存活对象并按阶段校准峰值。"
+    ],
+    [
+      "5 · 定位",
+      "依证据区分容量、生命周期、碎片及外部使用。"
+    ]
+  ],
+  "resources": [],
+  "notation": [
+    [
+      "MiB / GiB",
+      "MiB=2^20 bytes，GiB=2^30 bytes；GB 表示十进制 10^9 bytes。"
+    ],
+    [
+      "host / device time",
+      "host 为 CPU wall-clock；device time 为已完成 CUDA event 边界内区间，二者不可混用。"
+    ],
+    [
+      "alias / mutation",
+      "schema 中的别名和可变性按算子可观察语义理解，不等同于 Python 对象身份。"
+    ],
+    [
+      "教学算例",
+      "示例数字均为代数推导或显式假设，不是目标 GPU 实测 benchmark。"
+    ]
+  ],
+  "sections": [
+    {
+      "id": "18.1",
+      "title": "异步语义与计时：三种计时法的差异",
+      "purpose": "用 host 提交、设备执行及同步边界拆分一次调用的时间，识别异步计时中的重叠与遗漏。",
+      "sections": [
+        {
+          "heading": "host 提交时间不是设备完成时间",
+          "paragraphs": [
+            "CUDA 调用通常由 CPU 将工作提交到 stream 后返回，设备随后按 stream 顺序执行。因此普通 host timer 包围一次 launch，常测到的是提交耗时而非 kernel 完成时间。`torch.cuda.synchronize()` 可等待设备工作完成，但会改变并发边界，也会把之前排队的工作纳入测量。",
+            "CUDA Event 在指定 stream 上记录设备时间点；查询 elapsed time 前要确保结束 event 已完成。若开始和结束 event 位于不同 stream，必须显式建立依赖，否则两个时间戳未必构成期望区间。event 适合测设备时间线中的区间，不代表端到端请求延迟或 Python 开销。",
+            "第三类是端到端 wall-clock：它可包含 Python、调度、数据准备和同步，适合回答用户等待时间，但需明确定义开始/结束点。对异步调用，如果终点没有等待目标工作完成，wall-clock 仍会低估完成时间。报告同步位置、预热、重复次数和统计口径。 短 kernel 上重复 launch 可摊薄计时分辨率和 host 噪声，但批处理测量会改变队列深度与工作边界。不要把迭代批次平均值称作单次延迟 P95。需要逐请求尾延迟时，必须在真实请求边界采样，并控制并发、排队和同步。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c18-overview.svg",
+            "alt": "上方对照 CPU 提交和 GPU 执行泳道，下方展示静态 graph replay 及 allocated/reserved 统计框。 重点看 CPU 提交与 GPU 执行的时间重叠，不能把两条泳道直接相加。",
+            "caption": "CPU 与 GPU 泳道可以重叠；event、wall-clock 和请求延迟应按各自的同步边界报告。"
+          },
+          "equations": [
+            {
+              "label": "串行边界下的墙钟时间",
+              "mathml": "<mrow><msub><mi>T</mi><mi>wall</mi></msub><mo>=</mo><msub><mi>T</mi><mi>submit</mi></msub><mo>+</mo><msub><mi>T</mi><mi>device</mi></msub></mrow>",
+              "explanation": "仅假设串行且终点等待设备完成；提交与设备执行重叠时不能简单相加。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "同步后的 wall-clock",
+              "given": "host 提交耗时 0.20 ms，之后设备执行 1.80 ms；假设没有重叠且终点等待设备完成。",
+              "steps": [
+                "wall-clock=0.20+1.80=2.00 ms。",
+                "device event 区间是 1.80 ms。",
+                "未同步 host 计时可能只见提交成本，不能称为完成延迟。"
+              ],
+              "conclusion": "在无重叠且终点同步的假设下，完成时间为 2.00 ms，其中 1.80 ms 是设备区间；异步重叠会改变 host/device 区间的组合方式。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "用分层计时回答不同问题",
+              "paragraphs": [
+                "若问题是 kernel 在 GPU 上执行多久，可用同一 stream 的 event 包围工作并等待完成；若问题是一次 Python API 调用多久，则用 host timer 并明确是否同步；若问题是服务请求耗时，则从请求入口计至响应完成并同时记录排队与数据搬运。三者答案不同，不宜互相替代。",
+                "冷启动和稳态应分开。首次调用可能包含 context 初始化、模块加载、内存分配或编译；这些成本对长期服务和一次性作业的权重不同。预热次数不是普适常数：先检查数值稳定和设备频率/环境，再报告所测阶段，不能只丢弃“不好看”的样本。",
+                "多个 stream 并发时，串行 event 区间不能直接相加成总设备忙碌时间；不同工作可能重叠。系统时间线可展示依赖、空洞和重叠，kernel profiler 能提供设备侧持续时间，但 instrumentation 也会引入扰动。应先用低扰动端到端计时发现差异，再用追踪工具解释。 计时报告至少记录设备、软件版本、输入形状、dtype、stream、同步方式、预热策略、迭代结构与统计分位对象。若输入和输出复用，明确包括或排除拷贝；若 event 包围 Python 循环，说明 event 实际覆盖的是设备队列中的工作而不是纯 Python 函数时间。"
+              ],
+              "commonErrors": [
+                "未同步的 host timer 把异步提交当作 kernel 完成。",
+                "将 CUDA Event 时间当成端到端请求时间。",
+                "把批均值样本的 P95 误称为逐次调用的尾延迟。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "未同步的 host timer 把异步提交当作 kernel 完成。",
+        "将 CUDA Event 时间当成端到端请求时间。",
+        "把批均值样本的 P95 误称为逐次调用的尾延迟。"
+      ],
+      "lab": {
+        "title": "实验 18.1：验证异步语义与计时：三种计时法的差异",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证异步语义与计时：三种计时法的差异的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "host 提交花 0.20 ms，随后设备工作花 1.80 ms，终点同步等待完成。忽略其他成本，端到端时间是多少？",
+          "answer": "从提交开始到设备完成约 0.20+1.80=2.00 ms。event 测得的设备区间约 1.80 ms；未同步 host timer 可能只显示约 0.20 ms，不能用于报告完成延迟。"
+        },
+        {
+          "question": "开始 event 与结束 event 在同一 stream，且中间排入 5 个各 0.4 ms 的串行 kernel。理想设备区间约多少？",
+          "answer": "串行区间约 5×0.4=2.0 ms，不包括边界外工作和 event 开销。真实值需实测；若 kernel 在不同 stream 并发或存在依赖，该乘法不成立。"
+        }
+      ]
+    },
+    {
+      "id": "18.2",
+      "title": "CUDA Graph：capture 四大约束",
+      "purpose": "用静态地址和串行设备区间核对 capture/replay 假设，同时把图构建和边界外成本排除在例算之外。",
+      "sections": [
+        {
+          "heading": "捕获把一段工作变成可重放图",
+          "paragraphs": [
+            "`torch.cuda.CUDAGraph`/`torch.cuda.graph` 捕获支持的 CUDA 工作，并在 replay 时重复提交图中的 GPU 操作，降低部分 CPU launch 开销。图重放不是重新运行任意 Python 函数；输入通常通过静态缓冲区地址提供，改变数据值应拷贝到这些缓冲区，而不是假定 Python 对象变化会改变已捕获参数。",
+            "实践中要预热待捕获路径并使用独立 stream 处理依赖；capture 期间不应发生不支持的 CPU 同步、动态控制流或无法安全捕获的操作。PyTorch 官方 CUDA Graph 文档给出其版本对应的预热与 capture 用法。具体支持集受 PyTorch、CUDA、算子和 allocator 影响。",
+            "约束一是静态内存地址与生命周期：被图引用的输入、输出和中间存储必须在 replay 时有效。约束二是 CPU 不能在捕获区间等待设备结果。约束三是图中工作需可捕获且控制流固定。约束四是分配器、随机数和副作用要遵循 graph-safe 规则。 捕获池可能延长内存块生命周期；多个图共享 pool 必须遵循官方 API 的生命周期与顺序约束。图可以减少 launch overhead，却可能增加常驻显存。若工作本身计算密集、launch 已被隐藏，或 shape 经常改变，收益可能很小甚至为负。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c18-overview.svg",
+            "alt": "上方对照 CPU 提交和 GPU 执行泳道，下方展示静态 graph replay 及 allocated/reserved 统计框。 重点看固定输入地址与 captured graph 的 replay 关系。",
+            "caption": "replay 依赖图引用存储的有效生命周期；捕获范围内的操作支持性需按 PyTorch/CUDA 版本核验。"
+          },
+          "equations": [
+            {
+              "label": "静态图地址约束",
+              "mathml": "<mrow><msub><mi>addr</mi><mi>replay</mi></msub><mo>=</mo><msub><mi>addr</mi><mi>capture</mi></msub></mrow>",
+              "explanation": "概念表达被图引用的存储在 replay 生命周期中保持有效；不是任意输入对象自动被重新捕获。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "图内串行 kernel 时长",
+              "given": "静态图内有 200 个串行 kernel，每个设备区间按教学假设为 5 μs；不代表实测。",
+              "steps": [
+                "设备区间总和=200×5=1000 μs。",
+                "1000 μs=1 ms。",
+                "未计构图、输入 copy、排队与边界外同步。"
+              ],
+              "conclusion": "给定 200 个各 5 μs 的串行 kernel，其设备区间和为 1 ms；此数不包含 capture、输入更新、排队或同步边界外的工作。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "静态缓冲区、RNG 与 replay",
+              "paragraphs": [
+                "常见模式是分配固定形状的输入/输出缓冲区，在 replay 前将新输入 copy_ 到静态输入，再调用 graph.replay()。copy 本身的时间是否纳入测量取决于目标边界。图记录的输出缓冲区地址保持不变，因此调用方应明确何时读取及如何避免下次 replay 覆盖尚未消费的数据。",
+                "捕获期间的随机数必须使用 PyTorch CUDA Graph 支持的 generator/Philox 机制。不要假定捕获一次后每次 replay 都产生相同随机序列，或假定任意自定义 RNG 与 graph-safe。验证 API 文档规定的 RNG 语义，并比较捕获/非捕获路径的分布与状态推进。",
+                "静态 batch 与 shape 是典型使用场景。若请求 shape 不同，可按形状 bucket 建图、padding 到固定规格，或使用 eager/compile 的动态路径；每种方案都要计入 padding、额外图内存和切换开销。图 capture 失败时先缩小工作区，确认具体不支持操作，不能靠删掉同步而忽视正确性。 首次构图时间与 replay 延迟应分开报告。重复 replay 时同一图的静态输入被更新，采样需在每次 replay 后建立正确的完成边界；若测量仅含异步提交，结果仍不是设备完成时间。"
+              ],
+              "commonErrors": [
+                "误把 Python 函数重放等同于 graph replay。",
+                "捕获后释放或重新分配静态输入输出存储。",
+                "忽略 capture 对同步、动态控制流和 RNG 的约束。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "误把 Python 函数重放等同于 graph replay。",
+        "捕获后释放或重新分配静态输入输出存储。",
+        "忽略 capture 对同步、动态控制流和 RNG 的约束。"
+      ],
+      "lab": {
+        "title": "实验 18.2：验证CUDA Graph：capture 四大约束",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证CUDA Graph：capture 四大约束的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "捕获图包含 200 个串行 kernel，每个设备时长 5 μs；忽略其他成本，设备执行总时长是多少？",
+          "answer": "200×5 μs=1000 μs=1 ms。该算术只给出给定设备时长之和；不能据此推导 graph 对比 eager 的收益，因为没有计入 launch、排队、重叠和实际 kernel 时间。"
+        },
+        {
+          "question": "图内静态输入缓冲区为 4 MiB，输出为 2 MiB，另有 3 MiB 图池分配。最低列出的常驻载荷合计是多少？",
+          "answer": "按不重叠存储简单相加为 4+2+3=9 MiB。allocator 对齐、共享池和其他设备状态未计，故这是账面载荷而非精确物理占用。"
+        }
+      ]
+    },
+    {
+      "id": "18.3",
+      "title": "分配器行为：碎片、reserved vs allocated",
+      "purpose": "从 allocated 与 reserved 的差额出发，结合可复用块和设备外部占用判断缓存、碎片与泄漏假设。",
+      "sections": [
+        {
+          "heading": "从缓存池统计推断生命周期而非泄漏",
+          "paragraphs": [
+            "PyTorch CUDA allocator 会缓存已释放的块以便后续复用。`memory_allocated` 近似活跃 Tensor 分配，`memory_reserved` 是 allocator 管理的保留量；reserved 大于 allocated 本身并不证明泄漏。",
+            "设备总占用还可能含 CUDA context、库 workspace、其他进程与非 PyTorch 分配。`nvidia-smi` 与 PyTorch 统计口径不同；需要在相近时间点报告各自来源，不能用简单差值断言某个算子的精确大小。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c18-overview.svg",
+            "alt": "上方对照 CPU 提交和 GPU 执行泳道，下方展示静态 graph replay 及 allocated/reserved 统计框。 重点看 reserved 池和 allocated 活跃张量是不同统计范围。",
+            "caption": "allocated 与 reserved 的关系仅适用于对应 allocator 统计；设备总使用量还可能包含其他来源。"
+          },
+          "equations": [
+            {
+              "label": "allocator 统计关系",
+              "mathml": "<mrow><msub><mi>M</mi><mi>allocated</mi></msub><mo>≤</mo><msub><mi>M</mi><mi>reserved</mi></msub></mrow>",
+              "explanation": "同一 PyTorch allocator 统计口径下的常见关系；设备总占用还包含其他来源。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "allocator 缓存差额",
+              "given": "同一 PyTorch allocator 统计口径下，allocated=6 GiB、reserved=8 GiB。",
+              "steps": [
+                "缓存统计差额=8−6=2 GiB。",
+                "它不自动等于碎片字节或泄漏。",
+                "还要看快照、最大请求、活跃引用与设备外部占用。"
+              ],
+              "conclusion": "2 GiB 是该时刻 reserved 与 allocated 的统计差；需结合 snapshot 和请求尺寸，不能直接归类为泄漏或可供大块申请的空间。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "从缓存池统计推断生命周期而非泄漏：实践诊断",
+              "paragraphs": [
+                "分配尺寸模式变化可能产生碎片，使缓存总量不等于可满足某个大请求的连续块。结合 PyTorch 2.7 内存快照、失败请求尺寸和分配历史诊断；单看 reserved-allocated 差额不足以定位碎片。",
+                "释放 Python 引用未必立刻降低 reserved。`empty_cache()` 只释放可回收缓存块，不释放仍被 Tensor 引用的活跃内存，也不保证性能改善；频繁清缓存反而可能增加后续分配成本。"
+              ],
+              "commonErrors": [
+                "把 reserved-allocated 差额必然称为泄漏。",
+                "把进程设备总占用当作 Tensor 字节数。",
+                "认为 empty_cache 会释放活跃 Tensor 并解决所有 OOM。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "把 reserved-allocated 差额必然称为泄漏。",
+        "把进程设备总占用当作 Tensor 字节数。",
+        "认为 empty_cache 会释放活跃 Tensor 并解决所有 OOM。"
+      ],
+      "lab": {
+        "title": "实验 18.3：验证分配器行为：碎片、reserved vs allocated",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证分配器行为：碎片、reserved vs allocated的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "同一口径下 allocated=6 GiB、reserved=8 GiB，差额是多少？",
+          "answer": "8−6=2 GiB。仅此不能判定泄漏或碎片。"
+        },
+        {
+          "question": "设备空闲总量为 3 GiB，申请需要 4 GiB，能否仅凭空闲量保证成功？",
+          "answer": "不能；请求本身大于空闲量，且碎片、池限制和其他组件会进一步影响最大可分配块。"
+        }
+      ]
+    },
+    {
+      "id": "18.4",
+      "title": "峰值显存公式与实测校准",
+      "purpose": "按同时存活的参数与梯度载荷建立显存下界，再把估算残差交给分阶段实测解释。",
+      "sections": [
+        {
+          "heading": "按同一时刻的活跃载荷建立预算",
+          "paragraphs": [
+            "训练峰值可拆为参数、梯度、优化器状态、激活、临时 workspace、通信 buffer 与 allocator/graph pool。某时刻的估算应加总同时存活对象，而非将整个训练过程出现过的张量字节全部相加。",
+            "若有 P 个 FP32 参数，参数逻辑载荷为 4P bytes；梯度若同 dtype 且完整保留，另约 4P bytes。优化器状态并非固定倍数，受算法、精度和实现影响；混合精度可能同时存在低精度参数与高精度状态。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c18-overview.svg",
+            "alt": "上方对照 CPU 提交和 GPU 执行泳道，下方展示静态 graph replay 及 allocated/reserved 统计框。 重点看同时存活的存储项如何构成峰值，而非跨阶段求总和。",
+            "caption": "图中存储分类是预算框架；参数精度、workspace 和通信 buffer 需按实际配置测量。"
+          },
+          "equations": [
+            {
+              "label": "同时存活对象的峰值",
+              "mathml": "<mrow><msub><mi>M</mi><mi>peak</mi></msub><mo>≈</mo><msub><mi>max</mi><mi>t</mi></msub><mo>∑</mo><msub><mi>M</mi><mi>live,j</mi></msub><mo>(</mo><mi>t</mi><mo>)</mo></mrow>",
+              "explanation": "对同时活跃载荷求和的账面模型；allocator、workspace 和外部占用应单列。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "参数与梯度的 FP32 载荷",
+              "given": "有 1,000,000 个 FP32 参数及同 dtype、同数量的常驻梯度；不含其他训练状态。",
+              "steps": [
+                "参数载荷=1,000,000×4=4,000,000 bytes。",
+                "梯度载荷同为 4,000,000 bytes。",
+                "合计 8,000,000 bytes=8 MB（十进制）。"
+              ],
+              "conclusion": "参数与梯度的合计逻辑载荷为十进制 8 MB；该下界不含优化器状态、激活、workspace、分配器取整或其他设备占用。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "按同一时刻的活跃载荷建立预算：实践诊断",
+              "paragraphs": [
+                "激活受 batch、序列长度、保存策略和反向生命周期影响；workspace 随 kernel/库算法变化。每项应记录依据、dtype、生命周期和统计口径，避免把 reserved、逻辑字节与同一块物理内存重复相加。",
+                "用 max_memory_allocated 与 max_memory_reserved 对预算校准，在固定区间 reset 峰值统计并同步。残差可能来自漏项、复用、临时值或生命周期重叠，必须分阶段观察，不能添加未验证的固定百分比。"
+              ],
+              "commonErrors": [
+                "把所有层的激活总和当成同时峰值。",
+                "不核实优化器实现就假设状态倍数。",
+                "把 reserved 与逻辑张量估算重复相加。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "把所有层的激活总和当成同时峰值。",
+        "不核实优化器实现就假设状态倍数。",
+        "把 reserved 与逻辑张量估算重复相加。"
+      ],
+      "lab": {
+        "title": "实验 18.4：验证峰值显存公式与实测校准",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证峰值显存公式与实测校准的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "1,000,000 个 FP32 参数及同 dtype 常驻梯度，逻辑总载荷为多少十进制 MB？",
+          "answer": "参数与梯度各 4,000,000 bytes，合计 8,000,000 bytes，即 8 MB；不含其他项。"
+        },
+        {
+          "question": "账面预算 10 GiB，实测 allocated 峰值 11.5 GiB，残差是多少？",
+          "answer": "11.5−10=1.5 GiB。需要按阶段检查漏项与生命周期，不能直接断定是固定 workspace。"
+        }
+      ]
+    },
+    {
+      "id": "18.5",
+      "title": "OOM 的六种成因与定位顺序",
+      "purpose": "按总容量账本先估算余量，再结合大块请求、生命周期、graph pool 和其他进程定位 OOM。",
+      "sections": [
+        {
+          "heading": "从失败请求与峰值阶段逐项证伪",
+          "paragraphs": [
+            "OOM 常见来源包括活跃 Tensor 超预算、图或引用延长生命周期、临时 workspace 峰值、allocator 碎片/大块请求、CUDA Graph 池常驻、以及其他进程或设备组件。原因可叠加，报错时可用空间也可能因并发变化。",
+            "先记录失败位置、申请尺寸、allocated/reserved、设备状态与输入 shape；再按 forward、backward、optimizer、capture 分段测峰值。明确是否独占设备，再针对各阶段检查持有引用、workspace、图池或外部进程。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c18-overview.svg",
+            "alt": "上方对照 CPU 提交和 GPU 执行泳道，下方展示静态 graph replay 及 allocated/reserved 统计框。 重点看显存预算外还需排查池、生命周期及外部使用。",
+            "caption": "账面剩余不是连续块保证；定位 OOM 仍需结合请求尺寸、快照和设备并发情况。"
+          },
+          "equations": [
+            {
+              "label": "OOM 账面余量",
+              "mathml": "<mrow><msub><mi>M</mi><mi>margin</mi></msub><mo>=</mo><msub><mi>M</mi><mi>capacity</mi></msub><mo>−</mo><msub><mi>M</mi><mi>live</mi></msub></mrow>",
+              "explanation": "余量不保证某个大块请求成功；碎片、其他进程与池约束需另外检查。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "显存预算余量",
+              "given": "设备容量 24 GiB；参数/梯度 10 GiB、同时存活激活 8 GiB、workspace 峰值 3 GiB、其他组件 2 GiB。",
+              "steps": [
+                "账面占用=10+8+3+2=23 GiB。",
+                "账面余量=24−23=1 GiB。",
+                "该余量不保证 1 GiB 连续块可分配，也未包含碎片变化。"
+              ],
+              "conclusion": "四项账面占用后剩余 1 GiB；碎片、设备并发使用及连续块要求意味着这不是成功分配保证。"
+            }
+          ],
+          "subsectionsContinued": [
+            {
+              "heading": "从失败请求与峰值阶段逐项证伪：实践诊断",
+              "paragraphs": [
+                "若 live tensor 超预算，减少同时存活状态；若生命周期过长，释放无用引用并避免保留图；workspace 则检查算法与 shape；碎片需要 snapshot 和失败块证据；他进程需资源协调；graph pool 则核对图对象与静态缓冲区生命周期。",
+                "每次只改变一个变量并记录成功/失败边界。降低 batch 或清缓存可能改变算法、分配与吞吐，环境变量调参也可能有副作用；修复后复测正确性、step 时间、边界 shape 和重复运行稳定性。"
+              ],
+              "commonErrors": [
+                "盲目减 batch 或调 allocator，未保存原始证据。",
+                "仅凭异常行定位异步设备错误。",
+                "把其他进程占用误算为模型 Tensor。"
+              ],
+              "table": {
+                "caption": "本节诊断时应分开的概念",
+                "headers": [
+                  "观察项",
+                  "可得结论",
+                  "仍需验证"
+                ],
+                "rows": [
+                  [
+                    "接口/公式",
+                    "明确语义和计算假设",
+                    "完整边界、设备与版本行为"
+                  ],
+                  [
+                    "运行时观测",
+                    "显示实际调用或资源变化",
+                    "因果关系及是否代表全体输入"
+                  ],
+                  [
+                    "fallback/变换",
+                    "可解释为何仍得到结果",
+                    "目标实现是否真正执行"
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "commonErrors": [
+        "盲目减 batch 或调 allocator，未保存原始证据。",
+        "仅凭异常行定位异步设备错误。",
+        "把其他进程占用误算为模型 Tensor。"
+      ],
+      "lab": {
+        "title": "实验 18.5：验证OOM 的六种成因与定位顺序",
+        "goal": "在固定 PyTorch 2.7 环境下，用最小样例验证OOM 的六种成因与定位顺序的语义与运行路径；不预设性能结论。",
+        "setup": [
+          "记录 Python、PyTorch 精确版本、CUDA/驱动版本、设备型号、输入 shape/dtype/stride 和运行模式。",
+          "准备小尺寸确定性输入、CPU/数学参考结果以及可重复执行脚本；先验证普通 eager 路径。",
+          "为目标特性启用对应诊断日志或 profiler，并保存原始输出；日志字段以当前版本文档为准。"
+        ],
+        "steps": [
+          "写出本节算子的输入、输出、约束、别名/副作用和数值容差。",
+          "运行给定教学例或自行构造小样例，手算关键中间值并逐项对照实际结果。",
+          "分别测试正常、边界和不支持输入，确认错误显式且不会静默改变设备或 dtype。",
+          "在 eager 基线之上逐步启用目标功能，记录 schema/dispatch/fake/gradient/trace 等相应证据。",
+          "重复运行并检查结果稳定；将编译、预热、设备完成和 steady-state 计时边界分别标注。"
+        ],
+        "expected": [
+          "数值与参考值在声明的容差内一致。",
+          "观察到的元数据和调用路径与 schema、设备注册及版本文档相符。"
+        ],
+        "acceptance": [
+          "提供可从干净进程重跑的命令、环境版本和最小脚本。",
+          "覆盖至少一个正常输入、一个边界输入和一个明确不支持的组合。",
+          "结论引用可重复的运行时证据，且不把教学推导描述成硬件 benchmark。"
+        ],
+        "limitations": "单机小规模实验不能证明所有 shape、设备、版本、并发或生产工作负载都正确/更快。内部调试输出和实现细节可能随版本改变；性能结论须在目标环境重新测量。"
+      },
+      "exercises": [
+        {
+          "question": "24 GiB 设备上账本为参数/梯度 10 GiB、激活 8 GiB、workspace 3 GiB、其他组件 2 GiB，账面剩余多少？",
+          "answer": "合计 23 GiB，账面剩余 1 GiB。未计碎片与额外 buffer，不能保证大块申请成功。"
+        },
+        {
+          "question": "allocated=7 GiB、reserved=11 GiB，能否因差额 4 GiB 就断言额外申请 2 GiB 一定成功？",
+          "answer": "不能；缓存块可用性、碎片、池限制和设备其他使用均未知。需要检查失败请求及 snapshot。"
+        }
+      ]
+    }
+  ],
+  "chapterProject": {
+    "title": "项目：为 Stream、Graph 与显存 建立可复现验收包",
+    "goal": "交付一个最小算子/工作负载和可重跑验收包，将接口契约、正确性、元数据与运行路径分别验证。",
+    "deliverables": [
+      "定义精确算子语义、版本范围、输入支持表和至少一个明确不支持的条件。",
+      "提供 CPU/参考结果及目标实现；适用时提供 schema、fake/meta 与 autograd 注册。",
+      "提供正常、边界、梯度/compile 或时序/内存测试，并保存原始 trace 或断言输出。",
+      "报告版本、运行命令、shape/dtype/stride、单位、统计边界与局限。"
+    ],
+    "rubric": [
+      [
+        "正确性与单位",
+        "30%",
+        "公式、元数据、数值与边界行为可复算。"
+      ],
+      [
+        "路径证据",
+        "25%",
+        "dispatch、fake/gradient、trace 或内存依据可核验。"
+      ],
+      [
+        "版本与兼容",
+        "20%",
+        "明确 PyTorch/设备版本及支持、不支持组合。"
+      ],
+      [
+        "复现质量",
+        "15%",
+        "干净进程可按命令重跑，原始证据完整。"
+      ],
+      [
+        "结论边界",
+        "10%",
+        "区分假设、实测与未验证事项，不虚报性能。"
+      ]
+    ]
+  },
+  "references": [
+    {
+      "title": "PyTorch 2.7: CUDA semantics and CUDA Graphs",
+      "url": "https://docs.pytorch.org/docs/2.7/notes/cuda.html#cuda-graphs",
+      "version": "2.7",
+      "use": "用于核对 2.7 版本 API 或实现细节。"
+    },
+    {
+      "title": "PyTorch 2.7: torch.cuda.CUDAGraph",
+      "url": "https://docs.pytorch.org/docs/2.7/generated/torch.cuda.CUDAGraph.html",
+      "version": "2.7",
+      "use": "用于核对 2.7 版本 API 或实现细节。"
+    },
+    {
+      "title": "PyTorch 2.7: CUDA memory management",
+      "url": "https://docs.pytorch.org/docs/2.7/notes/cuda.html#memory-management",
+      "version": "2.7",
+      "use": "用于核对 2.7 版本 API 或实现细节。"
+    },
+    {
+      "title": "PyTorch v2.7.1 CUDA graph implementation",
+      "url": "https://github.com/pytorch/pytorch/tree/v2.7.1/torch/cuda",
+      "version": "v2.7.1",
+      "use": "用于核对 v2.7.1 版本 API 或实现细节。"
+    }
+  ],
+  "editorialNote": "本章为工程教材内容。PyTorch 的公开 API 以标注的 2.7 文档为准，Dispatcher、编译器与运行时的内部细节以 v2.7.1 对应源码为版本锚点；后续版本可能变化。示例数字均为可复算的教学假设，不声称任何设备实测结果。"
+}

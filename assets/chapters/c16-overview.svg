@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" role="img" aria-labelledby="title desc">
+  <title id="title">ATen 算子从 schema 到 backend 的概念路径</title>
+  <desc id="desc">左至右展示算子契约、DispatchKey 选择与 redispatch、设备 kernel，并从 schema 分别连接 FakeTensor 和 autograd 注册。图中路径为教学示意。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#334155"/>
+    </marker>
+    <style>
+      text{font-family:system-ui,sans-serif;fill:#0f172a}
+      .box{fill:#f8fafc;stroke:#64748b;stroke-width:2;rx:14}
+      .green{fill:#ecfdf5;stroke:#16a34a}
+      .blue{fill:#eff6ff;stroke:#2563eb}
+      .purple{fill:#f5f3ff;stroke:#7c3aed}
+      .arrow{stroke:#334155;stroke-width:2.5;fill:none;marker-end:url(#arrow)}
+      .label{font-size:18px;font-weight:650}
+      .small{font-size:14px;fill:#334155}
+    </style>
+  </defs>
+  <rect width="960" height="420" fill="#fff"/>
+  <text x="32" y="40" font-size="24" font-weight="700">算子契约与分发：职责分开，逐层验收</text>
+  <rect class="box" x="30" y="112" width="190" height="104"/>
+  <text class="label" x="125" y="151" text-anchor="middle">ATen schema</text>
+  <text class="small" x="125" y="179" text-anchor="middle">类型 · alias · mutation</text>
+  <rect class="box blue" x="286" y="112" width="210" height="104"/>
+  <text class="label" x="391" y="151" text-anchor="middle">DispatchKeySet</text>
+  <text class="small" x="391" y="179" text-anchor="middle">选择与 wrapper redispatch</text>
+  <rect class="box green" x="568" y="112" width="180" height="104"/>
+  <text class="label" x="658" y="151" text-anchor="middle">Backend kernel</text>
+  <text class="small" x="658" y="179" text-anchor="middle">设备数值执行</text>
+  <path class="arrow" d="M220 164H278"/>
+  <path class="arrow" d="M496 164H560"/>
+  <rect class="box purple" x="286" y="286" width="190" height="82"/>
+  <text class="label" x="381" y="320" text-anchor="middle">Fake / meta</text>
+  <text class="small" x="381" y="346" text-anchor="middle">只推导元数据</text>
+  <rect class="box purple" x="568" y="286" width="180" height="82"/>
+  <text class="label" x="658" y="320" text-anchor="middle">Autograd</text>
+  <text class="small" x="658" y="346" text-anchor="middle">显式梯度公式</text>
+  <path class="arrow" d="M125 216V327H278"/>
+  <path class="arrow" d="M220 196L552 327"/>
+  <text class="small" x="32" y="398">示意图：注册这三类行为并不互相替代；具体 key 路径依 PyTorch 版本和运行上下文而变。</text>
+</svg>

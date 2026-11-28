@@ -1,0 +1,865 @@
+{
+  "schemaVersion": 1,
+  "chapterId": "c07",
+  "title": "Triton 编程",
+  "subtitle": "从 block 程序、掩码与数值语义出发，逐步建立可验证的融合 kernel；性能结论必须绑定 workload、设备和软件版本。",
+  "estimatedStudyHours": 10,
+  "readingGuide": "先把张量索引翻译成 program instance 与 tile，再用掩码、边界测试和参考实现建立正确性证据。之后学习融合、归约、矩阵乘与调优；每次优化都记录编译配置、数值误差、设备信息及同口径时间。Triton 的语言和编译能力随版本发展，代码示例应在目标版本执行验证，不能把某个教程的配置当作跨版本保证。",
+  "outcomes": [
+    "解释 Triton program、block、lane 与逻辑张量形状之间的映射，正确处理尾块和非连续布局。",
+    "实现带边界 mask 的向量 kernel，并区分逐元素融合、launch 减少与设备流量变化。",
+    "用稳定归约实现 softmax，说明数值稳定性、归约次序和误差容限。",
+    "为矩阵乘、归一化和 SwiGLU 选择 tile、精度与 autotune 搜索空间，并报告限制。",
+    "使用 PyTorch 参考实现、边界测试、编译检查和 Nsight 工具诊断结果。",
+    "按 release、硬件、shape 与维护成本判断 Triton、torch.compile 或 CUDA 的适用边界。"
+  ],
+  "prerequisites": [
+    "理解张量 shape、stride、广播、浮点舍入、矩阵乘和基本概率归一化。",
+    "会使用 Python 与 PyTorch；应能阅读 CUDA grid/block 概念，但不要求先写过大型 CUDA 项目。",
+    "性能实验需要受支持的 GPU、Triton/PyTorch 安装及可选 Nsight 工具；无 GPU 时可完成推导和 CPU 参考验证，但不能把模拟数字写成设备结果。"
+  ],
+  "roadmap": [
+    ["1 · 映射", "从索引域构造 program id、block offsets 与 mask。"],
+    ["2 · 融合", "观察逐元素操作如何减少中间张量和 kernel 边界。"],
+    ["3 · 归约", "学习稳定 softmax、归一化及跨 tile 的约束。"],
+    ["4 · 调优", "围绕 tile、warp、流水参数进行有限且可复现的搜索。"],
+    ["5 · 取舍", "以正确性、可移植性、资源和实测证据比较编程路径。"]
+  ],
+  "notation": [
+    ["N", "一维张量长度；shape 描述维度，stride 描述相邻逻辑元素的地址步长。"],
+    ["B", "每个 program instance 处理的逻辑元素或 tile 尺寸；并非硬件 warp 大小。"],
+    ["pid", "program id；其映射到输出 tile 的方式由 kernel 网格定义。"],
+    ["mask", "逐元素谓词；为假时不得访问越界地址，load/store 的边界行为由所用 API 参数定义。"],
+    ["ε", "数值稳定项或容差；具体位置及意义须按算子定义，不可随意挪动。"],
+    ["T, E", "T 是明确边界内的时间；E 是相对参考实现的误差度量，需说明范数和 dtype。"]
+  ],
+  "sections": [
+    {
+      "id": "7.1",
+      "title": "block 语义与 tl.load / tl.store / mask",
+      "purpose": "从逻辑索引出发，把每个 program instance 的数据范围、地址计算和安全边界写清楚。",
+      "sections": [
+        {
+          "heading": "7.1.1 一个 program instance 表示一块逻辑工作",
+          "paragraphs": [
+            "Triton kernel 通常以网格启动多个 program instance，每个 instance 通过 program id 选择一个 tile，再用向量化 offset 表达 tile 内元素。以一维域为例，pid=p、block 大小为 B 时，第 j 个逻辑位置是 pB+j；这是一种程序映射，不意味着一个 program 等于一个 warp 或固定数量的线程。",
+            "地址必须从张量指针、逻辑索引和 stride 推导。连续一维数组可写为 ptr+i；二维张量的行列地址应由 row·stride0+col·stride1 组成。把连续布局假设硬编码进通用算子，会在转置视图、切片或 padding 输入上读错数据，即使常见测试 shape 看似通过。"
+          ],
+          "equations": [
+            {
+              "label": "一维 block 的全局索引",
+              "mathml": "<mrow><mi>i</mi><mo>=</mo><mi>pid</mi><mo>×</mo><mi>B</mi><mo>+</mo><mi>j</mi></mrow>",
+              "explanation": "j 在当前逻辑 tile 范围内；全局有效性仍需单独判断 i<N。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c07-overview.svg",
+            "alt": "Triton 网格映射示意：不同 program id 负责连续输出 tile，最后一个 tile 以 mask 屏蔽越界位置。",
+            "caption": "概念示意图，不表示 Triton 的硬件线程布局或特定编译器生成代码。"
+          },
+          "workedExamples": [
+            {
+              "title": "一百万元素的尾块",
+              "given": "N=1,000,000，B=256，pid 从 0 开始；每个位置执行 i=pid·B+j。",
+              "steps": [
+                "网格数为 ceil(N/B)=ceil(3906.25)=3907 个 program。",
+                "最后一个 program 的 pid=3906，起始索引为 3906·256=999,936。",
+                "其 j=0…63 有效，j=64…255 超出 N；有效元素数为 64。"
+              ],
+              "conclusion": "load 与 store 的 mask 应使用 i<N；只验证能被 B 整除的 N 会漏掉最常见的越界错误。"
+            }
+          ]
+        },
+        {
+          "heading": "7.1.2 掩码、stride 与内存安全",
+          "paragraphs": [
+            "带 mask 的 load/store 把边界谓词显式附着到每个 lane 的访问上。对无效 lane，load 的 fallback 值必须适合后续运算：求和常用零，求最大值需选不会改变有效最大值的中性值；softmax 的无效位置要避免产生 NaN 或错误分母。掩码只保护被它覆盖的访问，不能补救错误的基址或错误的 stride。",
+            "调试时覆盖 N=0（若接口允许）、N<B、N=B、N=B+1、非整除尾块、非连续视图及对齐边界，并检查输出未写区域和输入别名约定。不同 Triton 版本对类型、编译和可选参数可能演进；应以安装版本文档和实际编译诊断为准，不凭记忆假设签名。"
+          ],
+          "equations": [
+            {
+              "label": "二维张量的 stride 地址",
+              "mathml": "<mrow><mi>addr</mi><mo>=</mo><mi>base</mi><mo>+</mo><mi>row</mi><mo>×</mo><msub><mi>s</mi><mn>0</mn></msub><mo>+</mo><mi>col</mi><mo>×</mo><msub><mi>s</mi><mn>1</mn></msub></mrow>",
+              "explanation": "stride 以元素为单位时，地址偏移需按 API 指针类型解释；若以字节表达则必须另行换算。"
+            }
+          ],
+          "table": {
+            "caption": "常见边界故障与验证方式",
+            "headers": ["症状", "可能原因", "诊断"],
+            "rows": [
+              ["仅尾块错误", "mask 计算或 fallback 不当", "测试 B−1、B+1 与随机非整除 N"],
+              ["转置视图结果错误", "把逻辑索引当作连续物理地址", "传入实际 stride 并和 contiguous 副本对照"],
+              ["归约出现 NaN", "无效 lane 的值污染 max 或 exp 求和", "检查中性元素、空行语义与分母"],
+              ["重复调用结果变化", "未覆盖输出、数据竞争或别名未定义", "初始化输出并以检查工具/最小 case 复现"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 7A：实现带 mask 的 stride-aware copy",
+        "goal": "为一维与二维 copy 建立索引、尾块和非连续布局的可复验正确性证据。",
+        "setup": ["记录 Triton、PyTorch、Python、驱动与 GPU 版本。", "准备 PyTorch copy/索引参考结果和随机种子；确认测试输入的 shape 与 stride。"],
+        "steps": [
+          "实现一维 copy：pid 选择 tile，offset 生成位置，load/store 都使用有效性谓词。",
+          "先测 N=1、B−1、B、B+1 和不能整除 B 的大 N，逐项比较参考结果。",
+          "扩展到二维输入，显式传入两个 stride；用转置和切片视图验证地址计算。",
+          "对输出加入哨兵值，检查有效区完整写入且无效区没有越界改写。",
+          "保存最小失败样本、实际 launch 配置和编译错误/警告，避免只保留最终通过的 case。"
+        ],
+        "acceptance": ["全部测试在明示 dtype 下通过，比较包含边界元素。", "连续与非连续路径的索引公式和 stride 单位均有说明。", "不存在依赖输入恰好为整块或预先清零输出的隐含假设。"],
+        "limitations": "CPU 参考只能验证语义，不能证明设备侧无数据竞争；实际内存安全工具和可用检查能力随平台及工具版本而异。"
+      },
+      "exercises": [
+        {"question": "N=1025、B=128，网格数是多少？最后一个 tile 有效与无效 lane 各多少？", "answer": "ceil(1025/128)=9。前八块覆盖 1024 个元素，最后块从 1024 开始，仅 j=0 有效，127 个 lane 无效。"},
+        {"question": "二维视图 shape 为 (3,4)，stride=(1,3)，逻辑位置 (2,1) 的元素偏移是多少？", "answer": "2·1+1·3=5 个元素。若 API 指针单位不是元素，应先根据元素字节宽度换算；不能直接把 5 当作字节偏移。"}
+      ]
+    },
+    {
+      "id": "7.2",
+      "title": "向量加法：元素级融合的起点",
+      "purpose": "用简单逐元素运算建立 Triton 与参考实现的对照，并理解融合对临时张量、launch 和字节流量的影响。",
+      "sections": [
+        {
+          "heading": "7.2.1 从张量表达式到单 kernel",
+          "paragraphs": [
+            "向量加法 y=a+b 是认识逐元素 kernel 的好起点：每个输出只依赖同位置的两个输入，不需要跨 lane 通信。映射应先定义输入长度、dtype、stride 和别名约束，再选 tile 大小；尾块用 mask 保证合法读写，输出 shape 与 PyTorch 语义一致。",
+            "多个逐元素操作可以融合，例如 y=relu(a+b) 可在同一 tile 中完成加法和截断，避免显式中间张量及其额外 kernel 边界。但是否真正减少物理流量仍依赖编译结果、缓存与框架路径；“少一个张量”是语义/分配层面的判断，不等价于固定比例的速度提升。"
+          ],
+          "equations": [
+            {
+              "label": "向量加法",
+              "mathml": "<mrow><msub><mi>y</mi><mi>i</mi></msub><mo>=</mo><msub><mi>a</mi><mi>i</mi></msub><mo>+</mo><msub><mi>b</mi><mi>i</mi></msub></mrow>",
+              "explanation": "若输入为 FP32 且各自只读一次、输出写一次，算法级流量为 12 bytes/元素；缓存层级流量另行测量。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c07-overview.svg",
+            "alt": "两路输入 tile 经逐元素加法合成输出；相邻的激活可在同一输出 tile 内融合。",
+            "caption": "数据流概念图；不表示特定编译器一定消除全部中间物化。"
+          },
+          "workedExamples": [
+            {
+              "title": "FP32 一百万元素的算法级账本",
+              "given": "N=1,000,000；a、b、y 均为 FP32；忽略缓存、写分配和对齐事务。",
+              "steps": [
+                "工作量为 N 次加法，即约 1,000,000 FLOPs。",
+                "逻辑字节数为读 a、读 b、写 y：3·N·4=12,000,000 bytes。",
+                "AI=1/12≈0.0833 FLOP/byte；这是逻辑字节口径，不是 Nsight 的 DRAM 计数。"
+              ],
+              "conclusion": "短向量可能主要受启动及调用开销影响；不能把本例的 AI 单独当作硬件瓶颈结论。"
+            }
+          ]
+        },
+        {
+          "heading": "7.2.2 精度、输出分配与公平比较",
+          "paragraphs": [
+            "加法结果的 dtype、广播、非连续输入和输出分配需与目标算子契约一致。若参考路径会提升中间 dtype 或采用不同舍入顺序，逐位相等未必是正确标准；相反，仅用宽松 allclose 也可能掩盖索引错误。先定义绝对/相对容差，再分别检查误差最大位置、误差分布及特殊值。",
+            "性能对照必须固定计时边界：是否包含 Python dispatch、分配、编译、预热与同步。比较单 kernel 与 PyTorch 表达式时，二者的边界应相同，或明确分别报告端到端和设备事件时间。用 Nsight Systems 观察 launch 序列、用 Nsight Compute 看代表 kernel 的流量和资源，避免由单一带宽数字猜测融合效果。"
+          ],
+          "equations": [
+            {
+              "label": "最大绝对误差",
+              "mathml": "<mrow><msub><mi>e</mi><mi>max</mi></msub><mo>=</mo><msub><mi>max</mi><mi>i</mi></msub><mo>|</mo><msub><mi>y</mi><mi>i</mi></msub><mo>−</mo><msub><mi>y</mi><mi>i</mi><mtext>ref</mtext></msub><mo>|</mo></mrow>",
+              "explanation": "容差阈值取决于 dtype 与应用要求；误差指标必须与参考值和舍入路径一起记录。"
+            }
+          ],
+          "table": {
+            "caption": "向量 kernel 的结果解释",
+            "headers": ["观察", "可支持的解释", "仍需排除"],
+            "rows": [
+              ["融合后临时分配减少", "中间值可能被留在寄存器中", "编译器是否实际融合、寄存器压力是否上升"],
+              ["逻辑带宽高于 HBM 标称值", "工作集可能命中缓存或字节口径不同", "计数器、重复次数、时间边界"],
+              ["小 N 时融合变慢", "额外计算/寄存器或启动差异改变成本", "分配是否计时、编译是否预热"],
+              ["仅非连续输入失败", "遗漏 stride/广播规则", "传入视图元数据和输出契约"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 7B：比较加法与融合加激活",
+        "goal": "把正确性、逻辑字节和实测调用时间拆开记录，避免把理论流量估算当作硬件证据。",
+        "setup": ["准备 eager PyTorch 参考、随机输入和目标 dtype。", "选取短、中、长长度及非整除 tile 的 shape；无设备时仅做静态推导。"],
+        "steps": [
+          "实现加法 kernel，先通过长度、dtype、stride 与特殊值测试。",
+          "实现 add+ReLU 融合路径，并分别与两步参考路径核对输出。",
+          "预先分配输入和输出，分开记录包含分配与不含分配的计时边界。",
+          "预热之后采集多批样本，保存中位数、分布及原始样本，不把单次值当结论。",
+          "用系统时间线检查 kernel 数和意外同步，并把逻辑字节与物理计数器分栏报告。"
+        ],
+        "acceptance": ["两个算子均通过定义好的数值容差和非整除边界。", "性能数据注明计时边界、shape、版本与设备。", "融合收益只在实测样本和对应环境范围内陈述。"],
+        "limitations": "未控制 GPU 频率、并发负载或缓存热度时，不同轮次不可直接归因为代码差异；微小 kernel 的计时尤其易受边界影响。"
+      },
+      "exercises": [
+        {"question": "FP16 输入的向量加法，若输出也为 FP16，按每元素读两输入、写一个输出计算逻辑字节数。", "answer": "每元素 2+2+2=6 bytes；N 个元素为 6N bytes。若实际累加/输出 dtype 不同，应按真实读写对象重算。"},
+        {"question": "add+ReLU 融合减少了一个中间张量，是否可直接断言减少一半 HBM 流量？", "answer": "不可以。要看原路径的临时张量是否实际写回、缓存是否命中、编译路径及其他读写；可验证的表述应分别列出逻辑操作与 profiler 物理流量。"}
+      ]
+    },
+    {
+      "id": "7.3",
+      "title": "Triton Puzzles：递进 10 题",
+      "purpose": "以小问题逐层练习索引、mask、归约和 tile 映射；训练从不变量推理，而非背某个答案配置。",
+      "sections": [
+        {
+          "heading": "7.3.1 十级练习围绕不变量递进",
+          "paragraphs": [
+            "一个有用的递进序列是：一维 copy、带尾块的加法、二维 stride、广播、逐元素融合、行归约、softmax、转置 tile、矩阵乘 tile、带边界的复合算子。每题都先写输出定义、每个输出的依赖集合和有效索引域，再选择 program 映射；先证明每个有效输出恰好写一次。",
+            "题目难度来自新增约束，而非任意增加代码量。归约题需定义中性值、规约轴和空输入行为；转置与矩阵题需处理布局、tile 对齐和边缘 tile；复合题需同时检查中间精度与输出容差。每题留一个可运行的最小反例，比只保存成功 shape 更能帮助诊断。"
+          ],
+          "equations": [
+            {
+              "label": "输出覆盖不变量",
+              "mathml": "<mrow><mo>∀</mo><mi>i</mi><mo>∈</mo><mo>[</mo><mn>0</mn><mo>,</mo><mi>N</mi><mo>)</mo><mo>,</mo><mspace width=\"0.5em\"/><mo>∃</mo><mo>!</mo><mi>writer</mi><mo>(</mo><mi>i</mi><mo>)</mo></mrow>",
+              "explanation": "每个有效输出位置恰有一个写入者；并行归约等例外需明确采用的同步/原子语义。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c07-overview.svg",
+            "alt": "练习阶梯从一维索引与尾块开始，逐步加入二维 tile、归约和融合。",
+            "caption": "学习顺序示意，非官方题库内容；练习重点是逐项证明索引和数值不变量。"
+          },
+          "workedExamples": [
+            {
+              "title": "从 Puzzle 2 推导 grid",
+              "given": "向量长度 N=1003，tile B=128；每个 program 写一个互不重叠区间。",
+              "steps": [
+                "program 数为 ceil(1003/128)=8。",
+                "前七个 program 写 896 个元素，最后一个从 896 开始。",
+                "最后 tile 的 107 个元素有效；所有有效区间并集恰为 [0,1003)，两两不交。"
+              ],
+              "conclusion": "这个集合论检查同时验证覆盖与唯一写入，比仅比较总元素数更能发现重叠和空洞。"
+            }
+          ]
+        },
+        {
+          "heading": "7.3.2 练习用测试矩阵暴露边界",
+          "paragraphs": [
+            "每道题都要有小而可手算的例子、大于一个 tile 的例子、非整除边界、随机测试与压力 shape。对于归约，应加入常数行、极大/极小值、正负混合与 NaN/Inf 的契约测试；若应用不接受特殊值，也要把这一限制写入接口。",
+            "参考答案应解释为什么索引和计算成立，并指出哪些假设尚未覆盖。学习者可先在 CPU/PyTorch 中构造参考，再使用 Triton 的可用调试、解释或检查能力；具体工具接口以当前 release 文档为准。不要复制不同版本教程中可能已经变动的 launch 参数而跳过编译验证。"
+          ],
+          "equations": [
+            {
+              "label": "相对误差（非零参考值）",
+              "mathml": "<mrow><mi>e</mi><mo>=</mo><mfrac><mrow><mo>|</mo><mi>y</mi><mo>−</mo><msub><mi>y</mi><mtext>ref</mtext></msub><mo>|</mo></mrow><mrow><mo>|</mo><msub><mi>y</mi><mtext>ref</mtext></msub><mo>|</mo></mrow></mfrac></mrow>",
+              "explanation": "参考值接近零时相对误差不稳定，应同时使用绝对误差或按应用定义的混合容差。"
+            }
+          ],
+          "table": {
+            "caption": "建议的十题验证层次",
+            "headers": ["练习层", "新引入约束", "必须增加的测试"],
+            "rows": [
+              ["1–3 索引", "尾块、二维 stride、广播", "非整除长度与非连续视图"],
+              ["4–6 融合/归约", "中间值、归约轴与中性元", "极端值及误差度量"],
+              ["7–8 归约/布局", "稳定性与数据重排", "长行、边缘 tile、布局变化"],
+              ["9–10 复合算子", "资源、精度、融合边界", "代表 workload、回归和编译配置"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 7C：建立递进 Puzzle 验收表",
+        "goal": "把十个小 kernel 的推理、反例、正确性与性能边界沉淀为可复查的练习账本。",
+        "setup": ["使用固定软件环境和版本记录；挑选官方教程/仓库中与已安装 release 匹配的练习。", "准备独立参考实现，避免测试与被测 kernel 共用同一索引逻辑。"],
+        "steps": [
+          "为十题逐一写数学定义、索引域、输出唯一写入条件及 dtype。",
+          "先完成前四题，每题至少加入一个非整除 shape 和一个可手算小例子。",
+          "对归约与复合题单独记录中性值、数值容差、边界和特殊值约定。",
+          "每出现失败就保存最小失败 shape、输入种子、编译器版本及误差位置。",
+          "最后只对正确性通过的题采样性能，并注明编译时间是否包含在测量范围。"
+        ],
+        "acceptance": ["十题每题均有独立参考和至少一个边界反例。", "归约题的数值约定、空域和误差度量清晰。", "未完成或不支持的题目标为待验证，不以模拟结果替代设备结果。"],
+        "limitations": "Triton 教程和练习仓库会迭代；本实验要求绑定 release 或 commit，题目名称相似不保证 API 或目标硬件要求相同。"
+      },
+      "exercises": [
+        {"question": "一个二维输出有 33 行、65 列，tile 为 16×32。需要多少个二维 program tile？", "answer": "行方向 ceil(33/16)=3，列方向 ceil(65/32)=3，总计 3·3=9 个 tile；边缘 tile 仍须分别 mask 行列索引。"},
+        {"question": "为什么对归约输出只检查总和与参考一致仍可能不够？", "answer": "两个位置的错误可能互相抵消；应逐元素比较并检查最大误差、边界、归约轴和特殊值，必要时再验证不变量如概率和为 1。"}
+      ]
+    },
+    {
+      "id": "7.4",
+      "title": "Fused Softmax 与 online softmax 前置",
+      "purpose": "理解稳定 softmax 的归约结构和融合边界，为后续分块注意力中的 online 归约建立数学基础。",
+      "sections": [
+        {
+          "heading": "7.4.1 稳定 softmax 的两次归约",
+          "paragraphs": [
+            "softmax 将一行 logits 映射为和为 1 的概率。直接计算 exp(x) 可能上溢或下溢，因此先减去行最大值 m，再计算 exp(x−m) 并归一化。数学上对所有元素减去同一个常数不改变 softmax；数值上该变换把最大指数项变为 1。",
+            "融合 kernel 可以在寄存器或局部 tile 中保留行数据，避免中间张量往返；代价是每个 program 需要处理整行或分块协作，长行可能带来寄存器压力、低并行度或额外归约。归约轴、行长度、mask 位置以及输入和累加 dtype 都必须是算子契约的一部分。"
+          ],
+          "equations": [
+            {
+              "label": "稳定 softmax",
+              "mathml": "<mrow><msub><mi>p</mi><mi>i</mi></msub><mo>=</mo><mfrac><mrow><mi>exp</mi><mo>(</mo><msub><mi>x</mi><mi>i</mi></msub><mo>−</mo><mi>m</mi><mo>)</mo></mrow><mrow><munderover><mo>∑</mo><mrow><mi>j</mi></mrow><mrow><mi>n</mi></mrow></munderover><mi>exp</mi><mo>(</mo><msub><mi>x</mi><mi>j</mi></msub><mo>−</mo><mi>m</mi><mo>)</mo></mrow></mfrac><mo>,</mo><mspace width=\"0.4em\"/><mi>m</mi><mo>=</mo><msub><mi>max</mi><mi>j</mi></msub><msub><mi>x</mi><mi>j</mi></msub></mrow>",
+              "explanation": "公式假设行中至少有一个有效值；全 mask 行必须按接口单独定义，不能让 −∞−(−∞) 产生 NaN 后再猜测行为。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c07-overview.svg",
+            "alt": "Softmax 数据流先求行最大值，再减最大值、指数化和求和，最后归一化。",
+            "caption": "分步数学流程图；实际融合实现如何分配线程和寄存器由编译及配置决定。"
+          },
+          "workedExamples": [
+            {
+              "title": "三元素 softmax 手算",
+              "given": "x=[1,2,3]，采用自然指数，显示结果四舍五入到四位小数。",
+              "steps": [
+                "m=3，移位后为 [-2,-1,0]。",
+                "指数约为 [0.1353,0.3679,1]，总和约为 1.5032。",
+                "概率约为 [0.0900,0.2447,0.6652]，四舍五入误差使显示值之和可能略偏离 1。"
+              ],
+              "conclusion": "本例展示移位与归一化；低精度 GPU 结果应以实际 dtype 和指定容差比较，而非要求十进制打印值严格等同。"
+            }
+          ]
+        },
+        {
+          "heading": "7.4.2 长行与 online 归约的前置概念",
+          "paragraphs": [
+            "对两个互不相交的数据块，可各自维护最大值 m、缩放分母 l；合并时先取共同最大值，再按指数缩放两边分母。这种可合并状态是 online softmax 的关键：它允许以块为单位更新归一化统计量，而不保存所有指数值。后续注意力还需同步维护加权 value 累积，不能只把 softmax 分母公式照搬成完整 Attention。",
+            "教学实现应先验证一行、不同 tile 划分和不同合并次序，再考虑设备并行。浮点加法不满足结合律，分块顺序变化会带来可测舍入差异；全 mask 区域、因果 mask 和变长行也改变有效集合。若出现极端 logits，应检查最大值、分母是否有限及输出行和。"
+          ],
+          "equations": [
+            {
+              "label": "两个块的 softmax 状态合并",
+              "mathml": "<mrow><mi>m</mi><mo>=</mo><mi>max</mi><mo>(</mo><msub><mi>m</mi><mn>1</mn></msub><mo>,</mo><msub><mi>m</mi><mn>2</mn></msub><mo>)</mo><mo>;</mo><mspace width=\"0.5em\"/><mi>l</mi><mo>=</mo><msub><mi>l</mi><mn>1</mn></msub><mi>exp</mi><mo>(</mo><msub><mi>m</mi><mn>1</mn></msub><mo>−</mo><mi>m</mi><mo>)</mo><mo>+</mo><msub><mi>l</mi><mn>2</mn></msub><mi>exp</mi><mo>(</mo><msub><mi>m</mi><mn>2</mn></msub><mo>−</mo><mi>m</mi><mo>)</mo></mrow>",
+              "explanation": "li 是以各自 mi 为基准的指数和；空块需用明确定义的单位状态处理。"
+            }
+          ],
+          "table": {
+            "caption": "Softmax 调试检查点",
+            "headers": ["检查", "预期性质", "异常提示"],
+            "rows": [
+              ["最大值平移", "行内所有 logits 平移常数后概率不变", "mask 或最大值域定义不一致"],
+              ["行归一化", "有效概率和约为 1", "归约轴、分母或无效值错误"],
+              ["极端值", "有限输入通常得到有限结果", "exp 前未稳定化或精度范围问题"],
+              ["分块合并", "不同分块在容差内接近单块参考", "合并权重/状态漏项或舍入累积"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 7D：实现稳定行 softmax",
+        "goal": "对比参考实现、整行实现与分块状态推导，定位边界和归约数值误差。",
+        "setup": ["准备 PyTorch softmax 参考和多种行长；记录输入及累加 dtype。", "定义全 mask 行、因果 mask 和 NaN/Inf 的预期契约。"],
+        "steps": [
+          "先写稳定 softmax 的 CPU/PyTorch 参考，并记录输出和行和误差。",
+          "实现 Triton 行内 max、exp 和 sum，分别测试短行、非整块长行及极端 logits。",
+          "加入 mask 与尾块，确保被屏蔽位置不会影响最大值、分母或输出。",
+          "对不同 tile 划分和归约顺序比较最大绝对误差与相对误差。",
+          "测量前先确认编译已完成；若比较融合效果，同时记录 launch 数和相同计时边界。"
+        ],
+        "acceptance": ["所有有效输出与参考在事先声明的容差内一致。", "有效行概率和符合精度容差；无效位置符合接口约定。", "极端 logits 和非整块尾部均有覆盖，误差来源有记录。"],
+        "limitations": "此练习的归约实现不等价于 FlashAttention；完整注意力还需计算 QKᵀ、缩放、mask 与加权 V，并受布局和硬件流水影响。"
+      },
+      "exercises": [
+        {"question": "若 logits [1000,1001] 直接指数化，稳定变换后的指数和是多少？", "answer": "m=1001，移位为 [-1,0]，指数和为 e⁻¹+1≈1.3679；概率约为 [0.2689,0.7311]。"},
+        {"question": "为什么把一行拆成两个块后，块内 softmax 概率不能直接拼接？", "answer": "各块分母分别归一化，缺少全行共同的最大值与总分母。应合并 (m,l) 状态并同步合并注意力的加权输出累积。"}
+      ]
+    },
+    {
+      "id": "7.5",
+      "title": "矩阵乘法与 autotune",
+      "purpose": "理解矩阵乘的 tile 组织、精度选择和调参搜索，避免把少量试跑误当作通用最优配置。",
+      "sections": [
+        {
+          "heading": "7.5.1 tile 复用与边缘处理",
+          "paragraphs": [
+            "矩阵乘 C=AB 将输出矩阵按 BM×BN tile 分块，沿 K 维以 BK 为步长累加。一个输出 tile 同时复用 A 的 BM×BK 与 B 的 BK×BN 数据；tile 变大可提高局部复用，却也增加寄存器/共享资源需求，并减少可并发的 program 数。Triton 代码通常表达 tile 运算，编译器再依目标硬件降低到可用指令。",
+            "M、N、K 不整除 tile 时，A/B 的加载 mask 与输出 mask 需分别构造。累加类型与输入类型可以不同，矩阵乘的输出 cast 也属于语义的一部分。TF32、FP16、BF16 等路径精度与支持受设备、库、编译设置和版本影响；应记录配置并对应用误差进行验证，不凭 dtype 名称推断有效精度。"
+          ],
+          "equations": [
+            {
+              "label": "矩阵乘元素定义",
+              "mathml": "<mrow><msub><mi>C</mi><mrow><mi>i</mi><mi>j</mi></mrow></msub><mo>=</mo><munderover><mo>∑</mo><mrow><mi>k</mi><mo>=</mo><mn>0</mn></mrow><mi>K</mi></munderover><msub><mi>A</mi><mrow><mi>i</mi><mi>k</mi></mrow></msub><msub><mi>B</mi><mrow><mi>k</mi><mi>j</mi></mrow></msub></mrow>",
+              "explanation": "按乘加各计一次浮点操作，稠密 GEMM 常记为约 2MNK FLOPs；形状和计数口径需一致。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c07-overview.svg",
+            "alt": "矩阵乘通过输出二维 tile 与 K 方向循环加载 A、B 子块，最后 tile 使用边界谓词。",
+            "caption": "tile 复用的概念图；不是特定 Triton kernel 的资源或指令图。"
+          },
+          "workedExamples": [
+            {
+              "title": "一个 FP16 输入、FP32 输出 tile 的工作账本",
+              "given": "BM=32、BN=64、BK=32；不计重复 K tile、缓存和中间累加流量。",
+              "steps": [
+                "当前 K tile 的乘加约为 2·32·64·32=131,072 FLOPs。",
+                "读取 A/B 输入元素数为 32·32+32·64=3,072；FP16 输入共 6,144 bytes。",
+                "若最终输出 tile 写 FP32，则写 32·64·4=8,192 bytes；按这次读写合计，AI≈131,072/14,336≈9.14 FLOP/byte。"
+              ],
+              "conclusion": "这是单 K tile 的简化账本；真实 kernel 会在多个 K tile 间复用累加器，不能把该数字当成完整 GEMM 的 HBM 算术强度。"
+            }
+          ]
+        },
+        {
+          "heading": "7.5.2 autotune 是带约束的实验搜索",
+          "paragraphs": [
+            "autotune 在候选配置中测量表现并选择结果，搜索空间可能包括 BM、BN、BK、warp 数、stage 数及算法路径等 release 支持的选项。每个参数都改变资源和并行关系；搜索必须限定代表性 shape、dtype、布局和设备，并将编译/缓存行为与稳态测量区分。",
+            "配置选择不应只看一个 shape 的最快样本。要验证正确性、尾块、数值误差和内存资源，再按真实 workload 分布衡量几何平均或加权目标；同时记录搜索成本、缓存键和候选配置。Triton autotune 的具体接口、缓存和参数合法集合会演进，应以当前版本官方文档和编译器报错为准。"
+          ],
+          "equations": [
+            {
+              "label": "tile 数量与尾块",
+              "mathml": "<mrow><msub><mi>n</mi><mi>tiles</mi></msub><mo>=</mo><mo>⌈</mo><mfrac><mi>N</mi><mi>B</mi></mfrac><mo>⌉</mo></mrow>",
+              "explanation": "二维矩阵分别在 M、N 方向取 ceiling；K 循环也需按 BK 处理余数。"
+            }
+          ],
+          "table": {
+            "caption": "Autotune 候选筛选顺序",
+            "headers": ["阶段", "判断", "拒绝条件"],
+            "rows": [
+              ["语义", "数值与输出约定正确", "错误结果、越界或容差不通过"],
+              ["资源", "配置可编译并适合目标设备", "资源溢出或编译器明确拒绝"],
+              ["代表性", "覆盖实际 shape/dtype/layout", "只对单一合成 shape 调优"],
+              ["测量", "重复样本边界清晰", "把编译、缓存或干扰误记为 kernel 时间"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 7E：为 GEMM 建立受控候选搜索",
+        "goal": "在数值和工作负载约束内比较少量 tile 配置，并保存可复现证据。",
+        "setup": ["准备 PyTorch matmul 参考、多个 M/N/K 和布局。", "记录 GPU、Triton/PyTorch/CUDA 版本、dtype 与数值容差。"],
+        "steps": [
+          "实现正确的基线 GEMM，先覆盖矩阵维度小于 tile、正好整除和非整除三类。",
+          "选择有限候选 tile/warp/stage 组合，并确认当前 release 支持每个候选。",
+          "独立记录首次编译、调优过程和稳态计时，不将它们混成一次延迟。",
+          "对每个候选比较参考误差、边界正确性及资源/编译信息。",
+          "按实际 workload shape 权重汇总结果，同时报告最慢代表 case 与调优开销。"
+        ],
+        "acceptance": ["所有候选在定义容差内通过多个非平凡 shape。", "候选空间、release、缓存/编译边界均可复查。", "结论不宣称跨设备普遍最优，且保留 baseline。"],
+        "limitations": "教学搜索不是完整生产 autotuner；驱动、编译器、时钟、并发负载及缓存均可改变排名，未知设备上的最优配置须重新验证。"
+      },
+      "exercises": [
+        {"question": "M=130、N=70，BM=64、BN=32，需要多少个输出 tile？", "answer": "M 方向 ceil(130/64)=3，N 方向 ceil(70/32)=3，共 9 个输出 tile；M、N 的边缘访问各自 mask。"},
+        {"question": "调优结果在单一矩阵尺寸上快，但在生产 shape 分布上变慢，应如何判断？", "answer": "单 shape 不是代表目标。按预先定义的真实 workload 权重重新汇总，并核验尾块、布局和 launch 边界；如整体目标退化，应保留多配置分派或采用稳健 baseline，而非宣称优化成功。"}
+      ]
+    },
+    {
+      "id": "7.6",
+      "title": "LayerNorm / RMSNorm",
+      "purpose": "掌握归一化公式、行归约与融合的数据依赖，能够按特征宽度和数值约束诊断实现。",
+      "sections": [
+        {
+          "heading": "7.6.1 归一化公式和累加精度",
+          "paragraphs": [
+            "LayerNorm 对每个归一化行计算均值和方差，再以标准差归一化，并可应用逐特征 gamma、beta。RMSNorm 不减均值，只按均方根缩放，通常仍乘可学习权重。两者虽都含行归约，却不是可互换的函数；epsilon 放在平方根内还是别处也必须服从指定实现定义。",
+            "低精度输入常需要较高精度的统计量累加，但具体行为由实现、设备与调用 API 决定。融合可避免统计完成后写回中间张量，也可能让长行寄存器占用增长。对不同宽度、batch、对齐与 dtype 分别测试，并检查近常量输入、极大值、方差接近零及输出误差。"
+          ],
+          "equations": [
+            {
+              "label": "LayerNorm 与 RMSNorm",
+              "mathml": "<mrow><mi>LN</mi><mo>(</mo><mi>x</mi><mo>)</mo><mo>=</mo><mi>γ</mi><mo>⊙</mo><mfrac><mrow><mi>x</mi><mo>−</mo><mi>μ</mi></mrow><msqrt><mrow><mi>σ</mi><mo>²</mo><mo>+</mo><mi>ε</mi></mrow></msqrt></mfrac><mo>+</mo><mi>β</mi><mo>;</mo><mspace width=\"0.5em\"/><mi>RMSNorm</mi><mo>(</mo><mi>x</mi><mo>)</mo><mo>=</mo><mi>γ</mi><mo>⊙</mo><mfrac><mi>x</mi><msqrt><mrow><mi>mean</mi><mo>(</mo><mi>x</mi><mo>²</mo><mo>)</mo><mo>+</mo><mi>ε</mi></mrow></msqrt></mfrac></mrow>",
+              "explanation": "LayerNorm 的方差定义、是否含 unbiased 修正以及 epsilon 位置以接口约定为准；这里采用总体方差。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c07-overview.svg",
+            "alt": "归一化流程从行内统计量到逐元素缩放与可学习 affine 参数，强调统计后才能输出。",
+            "caption": "依赖关系图；没有规定唯一的线程分工或融合实现。"
+          },
+          "workedExamples": [
+            {
+              "title": "四元素 LayerNorm 的手算核对",
+              "given": "x=[1,2,3,4]，总体方差，epsilon=0.01，gamma=1、beta=0。",
+              "steps": [
+                "均值 μ=(1+2+3+4)/4=2.5。",
+                "总体方差=((−1.5)²+(−0.5)²+0.5²+1.5²)/4=1.25。",
+                "标准差项为 sqrt(1.25+0.01)=sqrt(1.26)≈1.1225；输出约为 [−1.3363,−0.4454,0.4454,1.3363]。"
+              ],
+              "conclusion": "RMSNorm 会使用 mean(x²)=7.5 而不减均值，所以结果不同；实现测试应确认调用的是哪一种算子。"
+            }
+          ]
+        },
+        {
+          "heading": "7.6.2 行映射、融合与异常诊断",
+          "paragraphs": [
+            "短行可以尝试让一个 program 处理一行或若干行；长行则可能需要改变 tile 与归约方式。行数少而宽度很大时，program 数不足会浪费并行资源；行宽很短时，每行独立启动又可能有较大调度开销。不存在脱离硬件、batch 和 shape 分布的固定最优映射。",
+            "诊断时比较参考统计量和 kernel 中间统计量，而不只看最终输出。LayerNorm 的方差可用稳定算法或明确推导的累加方式；简单 E[x²]−E[x]² 在数值接近时可能有消减误差。检查 gamma/beta 广播、归一化维度、非连续输入和 epsilon 精确位置；性能分析另需查看寄存器、占用与真实读写。"
+          ],
+          "equations": [
+            {
+              "label": "总体均值与方差",
+              "mathml": "<mrow><mi>μ</mi><mo>=</mo><mfrac><mn>1</mn><mi>D</mi></mfrac><munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>D</mi></munderover><msub><mi>x</mi><mi>i</mi></msub><mo>;</mo><mspace width=\"0.4em\"/><msup><mi>σ</mi><mn>2</mn></msup><mo>=</mo><mfrac><mn>1</mn><mi>D</mi></mfrac><munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>D</mi></munderover><msup><mrow><mo>(</mo><msub><mi>x</mi><mi>i</mi></msub><mo>−</mo><mi>μ</mi><mo>)</mo></mrow><mn>2</mn></msup></mrow>",
+              "explanation": "D 是指定归一化维长度；本文使用总体方差分母 D。"
+            }
+          ],
+          "table": {
+            "caption": "归一化常见错误",
+            "headers": ["错误", "表现", "检查点"],
+            "rows": [
+              ["把 RMSNorm 当 LayerNorm", "均值偏移输入时误差显著", "公式、参考 API 与权重约定"],
+              ["epsilon 放错位置", "小方差样本差异放大", "比较 sqrt(var+ε) 与 sqrt(var)+ε"],
+              ["错误归约维", "输出分布和 affine 对齐异常", "shape、stride、归一化轴"],
+              ["低精度统计溢出/消减", "极端或近常量行误差大", "累加 dtype 和中间统计量"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 7F：LayerNorm 与 RMSNorm 对照验证",
+        "goal": "按公式独立实现归一化并覆盖对统计和融合最敏感的输入。",
+        "setup": ["准备官方 PyTorch 参考调用并记录版本、epsilon、normalized_shape 与 dtype。", "生成随机、常量、偏移、极端值和非连续视图测试输入。"],
+        "steps": [
+          "实现逐行参考公式，明确总体方差、统计累加类型及 affine 参数广播。",
+          "编写独立 LayerNorm 与 RMSNorm 路径，不共享容易混淆的统计公式。",
+          "对每类输入比较中间均值/均方根、方差和最终输出误差。",
+          "测试不同行宽及 batch 数，覆盖整块和尾块，并确认输出写入完整。",
+          "在正确性通过后才比较融合与参考路径，记录分配、启动和 kernel 计时边界。"
+        ],
+        "acceptance": ["统计公式与目标接口语义一致，特殊输入通过预先定义的容差。", "LayerNorm 与 RMSNorm 的结果可由独立手算样本区分。", "报告按 shape/dtype 分类，不把单一宽度性能外推到全部模型。"],
+        "limitations": "不同库和硬件版本可能采用不同归约顺序与内部精度；严格逐位比较通常不合适，容差必须来自应用要求而非为通过测试临时放宽。"
+      },
+      "exercises": [
+        {"question": "x=[3,4]，RMSNorm epsilon=0、gamma=1，求归一化结果。", "answer": "mean(x²)=(9+16)/2=12.5，RMS=sqrt(12.5)≈3.5355，输出约 [0.8485,1.1314]。"},
+        {"question": "LayerNorm 的均值接近零但方差有轻微负值，最应检查什么？", "answer": "方差计算是否使用 E[x²]−E[x]²、累加精度和消减误差；理论总体方差非负，不能仅通过对结果 clamp 掩盖实现或精度问题。"}
+      ]
+    },
+    {
+      "id": "7.7",
+      "title": "Triton 与 torch.compile 的分工",
+      "purpose": "区分图编译、算子选择和自定义 kernel 的职责，基于可观测证据选择抽象层。",
+      "sections": [
+        {
+          "heading": "7.7.1 图层编译与 kernel 层表达",
+          "paragraphs": [
+            "torch.compile 面向 PyTorch 程序图进行捕获与优化，目标是减少解释器开销、融合可融合操作或调用相应编译后端；它不是某个 Triton kernel 的同义词。具体捕获范围、graph break、后端和优化行为会随 PyTorch 版本及代码特性变化，需检查实际图和编译日志。",
+            "直接写 Triton 适用于需要明确控制某段索引、tile 或特殊算子语义的场景。若框架已有高效算子或图编译已得到合适实现，自定义 kernel 会增加正确性、构建、缓存和维护成本。先用 profiler 找到关键路径和未满足的需求，再决定在哪一层介入。"
+          ],
+          "equations": [
+            {
+              "label": "端到端时间拆分",
+              "mathml": "<mrow><msub><mi>T</mi><mtext>end-to-end</mtext></msub><mo>=</mo><msub><mi>T</mi><mtext>dispatch</mtext></msub><mo>+</mo><msub><mi>T</mi><mtext>device</mtext></msub><mo>+</mo><msub><mi>T</mi><mtext>sync/other</mtext></msub></mrow>",
+              "explanation": "实际执行可能重叠；该加法仅用于明确计时组成，需用时间线而非盲目求和验证。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c07-overview.svg",
+            "alt": "从 PyTorch 计算图到候选后端，再到 Triton/CUDA kernel 的抽象层级示意。",
+            "caption": "概念分层，不保证每个 PyTorch release 都按同一后端路径编译任意程序。"
+          },
+          "workedExamples": [
+            {
+              "title": "分辨编译收益与设备 kernel 收益",
+              "given": "示例假设 eager 端到端为 120 μs，其中设备 kernel 100 μs；编译后端到端 80 μs，设备 kernel 仍为 100 μs。",
+              "steps": [
+                "端到端差值为 40 μs，但设备时间未变化。",
+                "在假设计时边界一致时，差异更可能来自 dispatch、融合/调度或计时组成，而不能说 kernel 本身提速。",
+                "检查时间线与编译图，确认没有把异步执行、同步位置或预热差异当成改进。"
+              ],
+              "conclusion": "这是用于解释计时边界的假设算例，不是 PyTorch 或 Triton 的性能承诺。"
+            }
+          ]
+        },
+        {
+          "heading": "7.7.2 逐层诊断与维护边界",
+          "paragraphs": [
+            "选择路径时先问：瓶颈是否由 Python/dispatch、图中冗余物化、现有库算子、内存访问还是自定义计算造成？torch.profiler 和 Nsight Systems 可帮助观察调用及时间线；Nsight Compute 可分析代表 kernel。不同工具视角和插桩会改变时间，采集用于归因，不应将 profiler 计时与无插桩 benchmark 混作一个数字。",
+            "若自定义 Triton kernel 确有收益，应维护 CPU/框架参考、动态 shape 覆盖、设备版本矩阵和 fallback。若必须依赖特定 compiler lowering 或设备特性，记录已验证组合及不支持条件。torch.compile 的公开选项和捕获语义以当前 PyTorch 文档为准，避免把内部后端细节当作稳定 API。"
+          ],
+          "equations": [
+            {
+              "label": "Amdahl 上限作为诊断辅助",
+              "mathml": "<mrow><mi>S</mi><mo>=</mo><mfrac><mn>1</mn><mrow><mo>(</mo><mn>1</mn><mo>−</mo><mi>f</mi><mo>)</mo><mo>+</mo><mfrac><mi>f</mi><mi>s</mi></mfrac></mrow></mfrac></mrow>",
+              "explanation": "f 是受优化部分占同一端到端基线时间的比例，s 是该部分加速比；不含并发或资源相互作用时才可直接套用。"
+            }
+          ],
+          "table": {
+            "caption": "选择抽象层的诊断表",
+            "headers": ["证据", "优先评估", "不是自动结论"],
+            "rows": [
+              ["大量 Python 调度且图稳定", "图编译/批处理路径", "不代表自定义 kernel 必需"],
+              ["中间张量和 launch 明确主导", "图融合或局部融合 kernel", "不保证合并后更快"],
+              ["成熟库算子占关键路径", "调用配置、shape 与布局", "不代表库实现有缺陷"],
+              ["特殊算子语义和稳定瓶颈", "Triton 或 CUDA 原型", "需额外承担维护与兼容成本"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 7G：比较 eager、torch.compile 与自定义 kernel",
+        "goal": "对同一数学功能建立多条实现路径，准确分离图编译、设备执行及调用边界。",
+        "setup": ["选择一个小型融合候选，记录 PyTorch/Triton 版本和动态 shape 要求。", "准备参考输出、固定输入与相同的预分配策略。"],
+        "steps": [
+          "测量 eager 基线，分别记录端到端调用时间与设备 kernel 时间。",
+          "运行 torch.compile 路径，检查编译/graph break 信息并将首次编译与稳态分开。",
+          "实现一个 Triton 路径，逐项验证边界、dtype、广播和别名语义。",
+          "用相同 workload 和计时边界采样，并使用系统时间线归因 launch、同步与空档。",
+          "汇总兼容性、维护成本和 fallback，而不仅按最快的单个测量值排序。"
+        ],
+        "acceptance": ["三条路径的数值结果符合相同容差。", "编译冷启动、稳态和端到端边界分别标明。", "选择结论有 profiler/workload 证据且写出维护及兼容限制。"],
+        "limitations": "torch.compile 捕获与后端行为在 release 间可能改变；对本地版本有效的观察不能直接推广到不同版本或任意动态 shape。"
+      },
+      "exercises": [
+        {"question": "编译路径首次运行很慢、后续较快，报告上线稳态时应如何处理？", "answer": "分别报告编译/冷启动成本与稳态执行，并说明生产生命周期、缓存与动态 shape 假设；不能无说明地把首次运行混入稳态均值或完全隐藏冷启动。"},
+        {"question": "Nsight Compute 显示 kernel 时间降低，但服务 P99 不变，可能说明什么？", "answer": "该 kernel 可能不是请求关键路径、被并发隐藏、调用频率低，或尾延迟受调度/其他阶段限制。需用端到端时间线定位关键路径，不能由局部 kernel 时间替代服务结论。"}
+      ]
+    },
+    {
+      "id": "7.8",
+      "title": "融合算子实战：SwiGLU",
+      "purpose": "通过门控 MLP 的逐元素部分练习跨投影与激活的融合边界，关注读写、精度和张量布局。",
+      "sections": [
+        {
+          "heading": "7.8.1 SwiGLU 的数学结构",
+          "paragraphs": [
+            "SwiGLU 常见形式先从输入产生两路投影 a、b，再计算 SiLU(a)⊙b；其中 SiLU(x)=x·sigmoid(x)。若投影由 GEMM 完成，投影后的门控与逐元素乘可能融合到 GEMM epilogue 或独立 kernel，但具体可行性取决于框架接口、输出布局、寄存器资源和实现。",
+            "讨论融合时必须区分“数学可融合”与“给定实现已融合”。即使把激活和乘法合并，也可能需要 materialize 两路 GEMM 输出，或者因为两路投影布局不同而增加搬运。精度也要逐处明确：投影累加、激活输入、乘法与最终 cast 的 dtype 可产生不同误差。"
+          ],
+          "equations": [
+            {
+              "label": "SwiGLU 与 SiLU",
+              "mathml": "<mrow><mi>SiLU</mi><mo>(</mo><mi>a</mi><mo>)</mo><mo>=</mo><mi>a</mi><mo>·</mo><mi>σ</mi><mo>(</mo><mi>a</mi><mo>)</mo><mo>;</mo><mspace width=\"0.5em\"/><mi>y</mi><mo>=</mo><mi>SiLU</mi><mo>(</mo><mi>a</mi><mo>)</mo><mo>⊙</mo><mi>b</mi></mrow>",
+              "explanation": "σ 为 logistic sigmoid；不同模型配置的权重打包和激活定义需以具体模型实现为准。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c07-overview.svg",
+            "alt": "两路投影 a、b 进入 SiLU 门控和逐元素乘法，输出融合到一个 tile。",
+            "caption": "SwiGLU 数据流示意；是否与投影 GEMM 合并由具体实现决定。"
+          },
+          "workedExamples": [
+            {
+              "title": "一个标量门控的数值检查",
+              "given": "a=2、b=1，采用 SiLU(a)=a/(1+e^(−a))。",
+              "steps": [
+                "sigmoid(2)=1/(1+e^(−2))≈0.8808。",
+                "SiLU(2)=2·0.8808≈1.7616。",
+                "输出 y=1.7616·1≈1.7616。"
+              ],
+              "conclusion": "若参考实现的门控次序或激活不同，结果不会相同；先对齐模型语义再谈融合。"
+            }
+          ]
+        },
+        {
+          "heading": "7.8.2 输出布局与融合收益的可证伪判断",
+          "paragraphs": [
+            "门控通常沿 hidden 维逐元素操作，可按连续输出 tile 映射；需要核实 a、b 的实际 stride 和是否来自拼接投影。若投影输出为交错布局而 kernel 假设分离连续平面，地址公式会错。对大张量，额外读写和 launch 可能值得优化；对小张量，融合引入的额外寄存器、转换或分派成本可能抵消收益。",
+            "先用独立参考验证形状、激活与梯度（若训练范围内），再测推理路径。检查输入/权重精度、饱和和误差累积；对比融合前后的中间分配、kernel 序列、峰值临时显存和端到端时间。任何加速结论都应附 workload、软件版本和测量边界，不能引用未在目标环境测得的性能数字。"
+          ],
+          "equations": [
+            {
+              "label": "SwiGLU 的逐元素工作量",
+              "mathml": "<mrow><mi>y</mi><mo>=</mo><mi>a</mi><mo>·</mo><mi>σ</mi><mo>(</mo><mi>a</mi><mo>)</mo><mo>·</mo><mi>b</mi></mrow>",
+              "explanation": "仅表示逐元素激活与门控关系；sigmoid 的特殊函数成本不适合简单按普通 FLOP 计数概括。"
+            }
+          ],
+          "table": {
+            "caption": "SwiGLU 融合诊断",
+            "headers": ["观察", "可能解释", "下一步证据"],
+            "rows": [
+              ["少一次临时写回", "激活/乘法阶段被合并", "系统时间线和分配跟踪"],
+              ["寄存器增加且占用下降", "融合扩大存活值范围", "编译资源信息、Compute 计数器"],
+              ["只在特定 layout 错误", "两路投影地址假设不一致", "stride、切片和拼接布局测试"],
+              ["训练与推理不同", "反向传播或保存中间量改变边界", "分别剖析 forward/backward 图"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 7H：逐元素 SwiGLU 原型",
+        "goal": "单独验证门控公式、两路投影布局与融合读写路径，不把 GEMM 性能混入激活 kernel 结论。",
+        "setup": ["准备可手算的小输入和 PyTorch SiLU/SwiGLU 参考。", "记录权重打包布局、stride、dtype 与输出 shape。"],
+        "steps": [
+          "实现独立逐元素参考，先核对标量和小向量手算值。",
+          "实现 Triton tile kernel，显式处理 a、b 的 stride 和尾块 mask。",
+          "测试随机值、接近零值、较大正负值及不同精度输入。",
+          "比较分离实现和融合实现的逐元素误差、临时分配与 kernel 序列。",
+          "若拓展到 GEMM epilogue，另行计量投影和后处理，确认比较边界一致。"
+        ],
+        "acceptance": ["公式和布局与目标模型一致，输出及必要梯度满足容差。", "尾块、stride 和极端激活输入均通过。", "报告区分激活 kernel 改变与 GEMM/端到端改变。"],
+        "limitations": "本实验只证明原型的语义和目标环境观察；不同模型权重布局、训练要求及编译器 lowering 需要独立验证。"
+      },
+      "exercises": [
+        {"question": "a=0、b=7 时 SwiGLU 输出是多少？", "answer": "SiLU(0)=0·sigmoid(0)=0，因此 y=0·7=0。"},
+        {"question": "若融合后峰值临时显存减少，但中位延迟增加，能否称融合更快？", "answer": "不能。可以准确报告临时显存减少和时间增加；需检查寄存器/占用、计时边界和 workload，并按部署目标权衡，而不能只选择有利指标。"}
+      ]
+    },
+    {
+      "id": "7.9",
+      "title": "Triton vs CUDA 对照：什么时候输",
+      "purpose": "建立同算子、同输入和同边界的比较方法，识别 Triton 不占优的场景和原因。",
+      "sections": [
+        {
+          "heading": "7.9.1 对照实验必须统一契约",
+          "paragraphs": [
+            "Triton 与 CUDA 的比较先统一数学定义、dtype、累加精度、layout、边界处理、输出分配和验证容差。CUDA 版本可能调用成熟库或手写 kernel；Triton 版本也可能触发不同编译策略。若一侧包含转换/分配而另一侧不含，结果只能代表整条路径，不能称为 kernel 对 kernel。",
+            "报告 latency、吞吐和资源时明确计时对象与统计样本。GPU Event 通常测量设备队列中的指定区间；主机计时还可能包括提交和同步。并发、时钟状态、热身、自动调优、编译缓存都会影响观察。记录原始样本和工具版本，避免把百分比差异包装成通用语言性能排名。"
+          ],
+          "equations": [
+            {
+              "label": "同口径相对差异",
+              "mathml": "<mrow><mi>Δ</mi><mo>%</mo><mo>=</mo><mn>100</mn><mo>×</mo><mfrac><mrow><msub><mi>T</mi><mtext>Triton</mtext></msub><mo>−</mo><msub><mi>T</mi><mtext>CUDA</mtext></msub></mrow><msub><mi>T</mi><mtext>CUDA</mtext></msub></mfrac></mrow>",
+              "explanation": "负值表示本次测得 Triton 时间更短；该符号约定、样本统计和计时边界必须随图表说明。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c07-overview.svg",
+            "alt": "Triton 与 CUDA 对照流程共享输入、语义、验证和计时边界，再分别记录编译及资源信息。",
+            "caption": "公平对照的方法流程，不暗示哪种实现必然更快。"
+          },
+          "workedExamples": [
+            {
+              "title": "如何解释一次假设测量",
+              "given": "仅为算术演示：同一边界下 CUDA=40 μs、Triton=44 μs，中位数样本且未给置信区间。",
+              "steps": [
+                "相对差异=100·(44−40)/40=10%。",
+                "这只表示该假设样本中 Triton 时间高 10%，没有误差范围就不能断言差异稳定。",
+                "再检查重复样本、shape、编译/调优是否计时及 profiler 资源证据。"
+              ],
+              "conclusion": "示例数字纯为公式演示，不是任何 Triton 或 CUDA benchmark。"
+            }
+          ]
+        },
+        {
+          "heading": "7.9.2 性能差距的可能来源与证据",
+          "paragraphs": [
+            "Triton 可能不占优的原因包括：工作负载已由高度优化的库实现、需要编译器尚未暴露的硬件功能、动态控制流/不规则地址难以映射、特定 shape 资源压力较高，或 graph/dispatch 路径不匹配。CUDA 也有编写、调优和版本适配成本；比较应该覆盖端到端开发与部署约束，而不止峰值单次 kernel。",
+            "从可检验假设开始：若怀疑寄存器压力，收集编译资源与 occupancy/stall 证据；若怀疑带宽，确认目标层级物理字节；若怀疑 launch，使用 Systems 时间线确认空洞。一次只改变一个因素，保留正确性回归，并对支持的 GPU/版本范围复测。"
+          ],
+          "equations": [
+            {
+              "label": "吞吐与时间关系",
+              "mathml": "<mrow><mi>R</mi><mo>=</mo><mfrac><mi>W</mi><mi>T</mi></mfrac></mrow>",
+              "explanation": "W 是同一边界完成的有效工作量；时间减少时吞吐提高，但只有两者口径完全一致才能直接比较。"
+            }
+          ],
+          "table": {
+            "caption": "Triton 未占优时的诊断顺序",
+            "headers": ["假设", "可观察证据", "避免的误判"],
+            "rows": [
+              ["库路径更成熟", "算子调用/内核实现与 shape 匹配", "仅凭语言标签下结论"],
+              ["资源压力", "编译资源、spill 或执行 stall", "把 occupancy 单指标等同性能"],
+              ["访问效率低", "DRAM/L2 物理流量和事务效率", "把逻辑字节率误称 HBM 带宽"],
+              ["提交/同步成本", "系统时间线和 host/device 时间差", "把异步设备时间当端到端时间"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 7I：同算子 Triton/CUDA 双实现对照",
+        "goal": "按相同接口比较一个代表算子的正确性、设备时间和适用条件，产出有边界的结论。",
+        "setup": ["使用同一输入数据、设备和框架环境；记录编译器、驱动与实现来源。", "准备参考结果、固定容差和相同输出分配策略。"],
+        "steps": [
+          "选取具有实际用途的算子，并写清 shape、dtype、stride、别名和边界契约。",
+          "分别实现或调用 Triton 与 CUDA 路径，先进行完整 correctness 与边界测试。",
+          "区分首次编译、预热、设备事件时间和端到端调用时间。",
+          "对多个 shape 采样并保存原始数据，报告分布而非只挑最快值。",
+          "对差距最大的代表 case 采集系统/计算 profiler 证据，验证瓶颈假设。"
+        ],
+        "acceptance": ["两侧语义和数值容差一致，shape 与数据布局相同。", "百分比差异可由原始样本复算，并附计时口径。", "结论明确写出已测硬件、版本、shape 和未覆盖范围。"],
+        "limitations": "有限 shape 的微基准无法概括所有 CUDA/Triton 路径；驱动、库和编译器更新后性能排序可能变化，须重新测量。"
+      },
+      "exercises": [
+        {"question": "Triton=30 μs、CUDA=32 μs，按本节公式 Triton 相对 CUDA 差异是多少？", "answer": "100·(30−32)/32=−6.25%，负号表示 Triton 测得时间低 6.25%；若统计不确定性覆盖此差异，结论应写为未能区分。"},
+        {"question": "为什么不能只比较 Nsight Compute 的 kernel duration 来决定部署路径？", "answer": "部署还受调用/分配、编译、同步、兼容性与端到端关键路径影响；Compute 插桩也会改变观测条件。应同时比较同边界服务路径和维护约束。"}
+      ]
+    },
+    {
+      "id": "7.10",
+      "title": "必须回退 CUDA 的四类情形",
+      "purpose": "把回退看成有证据的工程决策，识别性能、功能、可移植性和维护风险四类触发条件。",
+      "sections": [
+        {
+          "heading": "7.10.1 四类回退信号不是语言偏好",
+          "paragraphs": [
+            "回退或改用 CUDA 候选可由四类约束触发：目标硬件/API 功能当前不可由所用 Triton release 表达；代表 workload 经公平对照仍有可复现的关键路径差距；不规则控制、通信或资源约束让现有编译路径无法通过验收；生产支持矩阵与构建/调试需求超出团队可维护范围。每一类都要有证据和可复核的失败条件。",
+            "这些是评估类别，不是 Triton 普遍能力边界。语言与编译器持续演进，功能支持可能随 release、硬件架构及后端变化；在当前文档未确认前，应写“本环境/本版本未验证”，而非绝对断言。CUDA 也不能自动解决算法、数值或测量问题，迁移仍需维持同一契约。"
+          ],
+          "equations": [
+            {
+              "label": "工程取舍的概念成本",
+              "mathml": "<mrow><mi>C</mi><mo>=</mo><mi>C</mi><msub><mi>perf</mi><mi>measured</mi></msub><mo>+</mo><mi>C</mi><msub><mi>compat</mi><mi>support</mi></msub><mo>+</mo><mi>C</mi><msub><mi>maint</mi><mi>lifecycle</mi></msub></mrow>",
+              "explanation": "这是决策清单而非可直接相加的物理量；各项需按团队目标定义为成本、风险或硬门。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c07-overview.svg",
+            "alt": "先做语义与支持检查，再测关键路径和维护成本，最终保留 Triton 或回退 CUDA 的决策分支。",
+            "caption": "回退决策流程；任何分支都要求正确性先通过。"
+          },
+          "workedExamples": [
+            {
+              "title": "用四道门判定候选是否进入回退评估",
+              "given": "假设候选 kernel 在目标 release 无法通过编译，尚未做有效性能测量。",
+              "steps": [
+                "这首先属于功能/编译可表达性门，不属于已证实的性能劣势。",
+                "保留编译器版本、最小复现和错误信息，并核对官方文档中的目标支持条件。",
+                "若替代 CUDA 实现满足相同语义和数值约束，再分别评估部署成本。"
+              ],
+              "conclusion": "编译失败足以阻止该候选进入部署，但不足以声称 Triton 整体较慢。"
+            }
+          ]
+        },
+        {
+          "heading": "7.10.2 回退后仍需持续验证",
+          "paragraphs": [
+            "可靠回退设计保留可选实现、特性检测或明确的构建矩阵，并在不支持路径给出可读诊断。不要静默改用精度不同、边界语义不等价的 kernel；若有 fallback，应以同一测试集验证输出、错误处理和服务质量。对较新的工具链，先限定已验证环境，而不是用未验证的版本比较结论。",
+            "回退是生命周期决策，适合设定复查条件：新 release 支持目标功能、关键 shape 的性能差距消失、团队获得维护能力或目标硬件改变时重新评估。记录切换触发器、回归测试和退出标准，避免临时 workaround 变成无人负责的分叉。"
+          ],
+          "equations": [
+            {
+              "label": "关键路径局部加速的端到端上限",
+              "mathml": "<mrow><msub><mi>S</mi><mtext>end</mtext></msub><mo>=</mo><mfrac><mn>1</mn><mrow><mo>(</mo><mn>1</mn><mo>−</mo><mi>f</mi><mo>)</mo><mo>+</mo><mi>f</mi><mo>/</mo><mi>s</mi></mrow></mfrac></mrow>",
+              "explanation": "f 为端到端时间中受影响部分，s 为局部加速比；需基于未被重叠隐藏的关键路径测量。"
+            }
+          ],
+          "table": {
+            "caption": "回退决策记录模板",
+            "headers": ["类别", "最小证据", "重新评估触发器"],
+            "rows": [
+              ["功能", "目标版本编译/功能验证与官方支持边界", "release 或硬件支持变化"],
+              ["性能", "同边界多样本、生产代表 shape 和 profiler 证据", "关键 workload 或优化实现变化"],
+              ["正确性/资源", "反例、错误、数值和资源限制记录", "编译器 lowering 或算法变更"],
+              ["维护", "构建矩阵、调试能力与负责人评估", "工具和团队支持能力变化"]
+            ]
+          }
+        }
+      ],
+      "lab": {
+        "title": "实验 7J：制作 Triton/CUDA 取舍与回退记录",
+        "goal": "针对一个实际 kernel 建立可审计的四类回退判断和长期复查条件。",
+        "setup": ["选取目标产品中的一个已定位算子瓶颈。", "收集官方 release 文档、最小复现、参考结果及目标部署矩阵。"],
+        "steps": [
+          "先写四类门槛：功能/编译、关键路径性能、正确性/资源、维护/部署。",
+          "对每类记录现有证据、未知项和最小下一步验证，不把未知写成否定结论。",
+          "若启动 CUDA 原型，保持输入输出、精度、边界和计时约定与 Triton 相同。",
+          "验证 fallback 在支持和不支持设备上的行为、错误信息与回归测试。",
+          "定义触发复查的 release/硬件/工作负载变化，并指派维护责任。"
+        ],
+        "acceptance": ["每个回退结论都可追溯到当前版本、设备和实测/编译证据。", "候选与 fallback 的语义及数值测试一致。", "未知能力明确标为未知，且有复查条件和维护责任。"],
+        "limitations": "课程中的四类信号是工程决策框架，不构成 Triton 功能支持清单；具体能力必须查验所用版本官方资料与目标设备。"
+      },
+      "exercises": [
+        {"question": "新 Triton 版本发布后，之前因功能不可表达而回退的算子应如何处理？", "answer": "把它重新列入验证，而非自动切回：检查新版本文档与设备支持，构造最小编译和正确性测试，再按生产 workload 做同口径性能与部署评估。"},
+        {"question": "某 CUDA 版本在单一 benchmark 快 5%，但端到端没有可测变化，是否满足性能回退理由？", "answer": "目前不足以证明。需要确认差异可复现、对应实际关键路径并影响预先定义的目标；同时纳入 CUDA 的兼容和维护成本。"}
+      ]
+    }
+  ],
+  "chapterProject": {
+    "title": "综合项目：交付一个可复现的融合 kernel 评估包",
+    "deliverables": [
+      "算子契约：公式、shape/layout/dtype、边界、别名规则、数值容差和参考实现。",
+      "Triton 源码与编译配置：release、目标设备、候选 tile、warp/stage 参数及编译记录。",
+      "正确性矩阵：非整除尾块、stride、极端值和多个代表 shape 的原始结果。",
+      "性能账本：冷启动、预热、设备计时、端到端时间、原始样本及测量边界。",
+      "Nsight Systems/Compute 证据：关键路径、流量层级与资源诊断；解释工具采集局限。",
+      "Triton、框架编译路径与 CUDA 候选的适用矩阵，注明未测试条件和回退策略。"
+    ],
+    "rubric": [
+      ["语义和数值", "30%", "接口契约完整，边界与误差均可复验。"],
+      ["实现和调优", "20%", "索引、mask、tile 和候选空间有依据。"],
+      ["测量证据", "25%", "原始样本、计时边界、设备及版本记录完整。"],
+      ["诊断", "15%", "瓶颈解释使用可观察证据，不夸大单一指标。"],
+      ["可维护性", "10%", "fallback、版本限制和复查条件明确。"]
+    ]
+  },
+  "references": [
+    {"title": "Triton Documentation: Tutorials", "url": "https://triton-lang.org/main/getting-started/tutorials/index.html", "use": "官方教程与语言示例；核对所安装 release 的语法、API 与硬件前提。"},
+    {"title": "OpenAI Triton repository", "url": "https://github.com/triton-lang/triton", "use": "源代码、release、问题追踪和版本信息；具体功能以对应 tag/commit 为准。"},
+    {"title": "PyTorch torch.compile documentation", "url": "https://docs.pytorch.org/docs/stable/torch.compiler.html", "use": "图编译的公开使用说明、限制和调试入口；行为随 PyTorch 版本演进。"},
+    {"title": "NVIDIA CUDA C++ Programming Guide", "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/", "use": "CUDA 执行、内存和同步模型；用于理解比较路径而非假定某 kernel 性能。"},
+    {"title": "NVIDIA Nsight Compute Profiling Guide", "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html", "use": "硬件性能指标、Roofline 与采集边界说明。"},
+    {"title": "NVIDIA Nsight Systems User Guide", "url": "https://docs.nvidia.com/nsight-systems/UserGuide/index.html", "use": "系统时间线、CPU/GPU 活动和同步归因。"}
+  ],
+  "editorialNote": "本章示例数字均标明为手算或假设，不是设备 benchmark。Triton、PyTorch、CUDA 与 profiler 能力会随版本和硬件变化；对外性能结论必须附目标环境、workload、测量边界及原始证据。"
+}

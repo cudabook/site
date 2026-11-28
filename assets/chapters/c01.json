@@ -1,0 +1,868 @@
+{
+  "schemaVersion": 1,
+  "chapterId": "c01",
+  "title": "性能的度量语言：从理论上界到可复现实测",
+  "subtitle": "先定义工作量和边界，再判断瓶颈；先观察关键路径，再把局部收益换算为服务和成本收益。",
+  "estimatedStudyHours": 10,
+  "readingGuide": "本章不是一张“峰值越高越快”的指标清单，而是一套可证伪的分析方法。先明确被测工作和测量边界，再建立上界模型，随后用不同粒度的实验检验模型，最后回到服务 SLO 与成本。阅读时请把每个数字都追问三件事：单位是什么、分子分母如何定义、它来自理论推算还是目标设备实测？",
+  "outcomes": [
+    "从算子数学定义推导 FLOPs、逻辑字节数和算术强度，并说明计数约定。",
+    "推导单级和多级 Roofline 上界，能用单位一致的数字判断候选瓶颈，而不把模型上界误报成性能预测。",
+    "区分延迟、吞吐、occupancy、执行利用率、带宽利用率和 % of peak，写出每项指标的统计边界。",
+    "设计能分离冷启动、稳态和测量扰动的 benchmark，并保存足以复现和复算的原始证据。",
+    "从时间线识别关键路径和并发重叠，用 Amdahl 定律估算优化上限。",
+    "将实际有效吞吐和设备成本换算为单位 token 成本，并避免对已包含利用率的实测吞吐重复修正。"
+  ],
+  "prerequisites": [
+    "能进行科学计数法、比例、单位换算和简单代数运算。",
+    "知道矩阵乘法、向量加法和基本 GPU kernel 的输入/输出概念；本章不要求读者已经写过 CUDA。",
+    "实验部分需要一台可用 CUDA GPU、支持 CUDA 的 PyTorch 和 NVIDIA Nsight 工具。没有 GPU 时仍可完成手算、脚本审阅与静态练习，但不得把模拟值当成设备测量。"
+  ],
+  "roadmap": [
+    ["1 · 建模", "从数学定义写出 FLOPs、逻辑字节和目标存储层级，先检查单位。"],
+    ["2 · 测量", "区分冷启动与稳态，确认 Event/Host 的计时边界，保留原始样本。"],
+    ["3 · 归因", "用 Roofline 形成候选瓶颈，再用 Systems 时间线和 Compute 计数器证伪。"],
+    ["4 · 外推", "用关键路径与 Amdahl 定律估算服务收益，用同一质量与 SLO 做回归。"],
+    ["5 · 决策", "把周期账单和有效 token 汇总为单位成本，并对利用率与需求做敏感性分析。"]
+  ],
+  "resources": [
+    {
+      "label": "下载：向量加法与 GEMM Roofline benchmark 脚本",
+      "path": "assets/chapters/c01/benchmark_roofline.py",
+      "description": "PyTorch eager 路径、CUDA Event 计时、正确性检查、原始样本 JSON 输出；算法级字节不是 DRAM 计数器。"
+    }
+  ],
+  "notation": [
+    ["M, N, K", "矩阵乘 C[M,N]=A[M,K]B[K,N] 的维度；A、B、C 的实际布局由 stride 描述。"],
+    ["FLOP", "一次浮点运算的计数单位；FMA 通常按 2 FLOPs 计，但“指令数”和“操作数”不是同一个量。"],
+    ["Q", "在明确的测量边界内完成的有效工作量，例如 FLOPs 或输出 token 数。"],
+    ["D_L", "跨越内存层级 L 的字节数；L 可以是 HBM、L2、L1/shared 等，不能省略层级下标。"],
+    ["AI_L", "相对于层级 L 的算术强度，Q_FLOP / D_L，单位 FLOP/byte。"],
+    ["P_peak,L", "同一设备、同一精度和同一稀疏口径下的计算峰值；只能作为理想上界。"],
+    ["BW_L", "层级 L 的可持续带宽或理论带宽；使用时必须注明来源和口径。"],
+    ["T, X", "T 是指定边界内的时间；X 是单位时间完成的工作量。二者的边界必须一致。"]
+  ],
+  "sections": [
+    {
+      "id": "1.1",
+      "title": "FLOPs → Roofline：算术强度与瓶颈判定",
+      "purpose": "回答“这个 kernel 的理论上限在哪里，当前证据支持什么瓶颈假设？”",
+      "sections": [
+        {
+          "heading": "1.1.1 工作量先从数学定义开始",
+          "paragraphs": [
+            "FLOP 不是机器指令，也不是某个 profiler 的计数器名称，而是对浮点运算工作量的一种约定。以 C=AB 为例，C_ij=sum(k=0..K-1) A_ik B_kj。按一次乘法加一次加法计数，每个输出元素约有 2K FLOPs，因此稠密 GEMM 的常用工作量为 2MNK。若将 fused multiply-add 视为一条机器指令，指令数可能是 MNK 条左右，但按浮点操作数仍计为 2MNK。报告必须写清采用哪种口径。",
+            "通用矩阵乘法 C=alpha AB+beta C 还需要处理 beta。若 beta=0，旧 C 不需要作为输入读取；若 beta 非零，旧 C 也构成读流量。alpha、beta 为零、单位值或常量时，编译器和库可能采用不同路径。精确的工作量与字节估计要从实际调用契约出发，而不是套用一个脱离参数的公式。",
+            "算子工作量也不应把所有指令都强行折算为 FLOPs。地址计算、整数比较、谓词、归约同步、原子操作和特殊函数的代价不属于传统 FLOP 计数。若某 kernel 的 Roofline 点远低于理论屋顶，可能是这些指令、依赖链、低并行度、launch 或同步限制；正确结论是模型不足以解释，而不是修改 FLOP 口径把点“推到屋顶”。"
+          ],
+          "equations": [
+            {
+              "label": "稠密 GEMM 的常用 FLOP 计数",
+              "mathml": "<mrow><mi>F</mi><mo>≈</mo><mn>2</mn><mi>M</mi><mi>N</mi><mi>K</mi></mrow>",
+              "explanation": "假设每个乘加按 2 FLOPs、没有利用稀疏跳过、没有将输出 epilogue 的其他运算计入。"
+            },
+            {
+              "label": "算术强度（指定存储层级）",
+              "mathml": "<mrow><msub><mi>AI</mi><mi>L</mi></msub><mo>=</mo><mfrac><mi>F</mi><msub><mi>D</mi><mi>L</mi></msub></mfrac></mrow>",
+              "explanation": "AI 不是算子固有的单一常数；它随层级、缓存复用、实现和工作负载边界变化。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "FP32 方阵 GEMM：把 FLOPs 和字节放在同一边界",
+              "given": "M=N=K=1024，A、B、C 为 FP32，beta=0；先采用朴素的算法级最小读写估计，不假设物理流量已经实测。",
+              "steps": [
+                "F=2×1024³=2,147,483,648 FLOPs，约 2.15 GFLOPs。",
+                "A、B、C 各有 1024² 个元素；4 字节/元素，理想读 A/B、写 C 的总量为 3×1024²×4=12,582,912 bytes=12 MiB（约 12.58 MB）。",
+                "AI≈2,147,483,648 / 12,582,912≈170.67 FLOP/byte。"
+              ],
+              "conclusion": "这是算法级估算，不是 HBM 计数器读数。一个高效 GEMM 会在 tile 内多次复用 A、B；具体 HBM/L2 物理事务取决于 tile、缓存、对齐、写入策略和计数口径。"
+            },
+            {
+              "title": "FP32 向量加法：低 AI 只说明带宽屋顶较低",
+              "given": "y[i]=a[i]+b[i]，N 个 FP32 元素，忽略缓存复用、写分配等实现细节。",
+              "steps": [
+                "每元素 1 次加法，即约 1 FLOP。",
+                "读 a、读 b、写 y，算法级流量至少 3×4=12 bytes/元素。",
+                "AI≈1/12=0.0833 FLOP/byte。若带宽屋顶取 1.0 TB/s，模型给出的带宽上界是约 83.3 GFLOP/s；该数字只用于演示单位一致的代入。"
+              ],
+              "conclusion": "若实测只有 20 GFLOP/s，不能仅凭低 AI 断言 HBM-bound。还要查看实际流量、缓存命中、有效带宽、launch 开销和并行度；短向量通常无法达到大工作集稳态带宽。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c01-roofline.svg",
+            "alt": "归一化 Roofline 概念图：纵轴为性能相对计算峰值，横轴为算术强度相对 ridge point；斜线是内存带宽上界，水平线是计算峰值上界，交点为 ridge point。彩色点和白色移动点均是教学示意，不代表 GPU 实测。",
+            "caption": "概念图，未绑定特定 GPU 的峰值、带宽或计数器数据。白色动态点仅示意算术强度变化、短时间内性能不变的情形，并非测量轨迹。实际分析应为每个内存层级采用相匹配的字节数与带宽，并将实测点和计数器证据叠加。"
+          },
+          "table": {
+            "caption": "建模时必须显式记录的流量边界",
+            "headers": ["计量对象", "回答的问题", "不能混为一谈"],
+            "rows": [
+              ["算法级逻辑字节", "按算子语义至少需要读/写多少有效元素？", "不等于 DRAM 实际传输字节"],
+              ["L2 请求/事务字节", "哪些访问到达/穿越 L2？命中与扇区效率如何？", "不等于 HBM 流量，也不必等于逻辑字节"],
+              ["HBM/DRAM 字节", "外部显存控制器实际处理了多少流量？", "不等于模型输入/输出张量总大小"],
+              ["缓存驻留工作集", "重复执行时是否主要命中缓存？", "不能把缓存带宽称为 HBM 带宽"]
+            ]
+          },
+          "subsectionsContinued": [
+            {
+              "heading": "1.1.2 从 Roofline 上界到 ridge point",
+              "paragraphs": [
+                "单级 Roofline 把可达性能上界写成 P<=min(P_peak, AI×BW)。P_peak 的单位是 FLOP/s；AI 的单位是 FLOP/byte；BW 的单位是 byte/s，因此 AI×BW 仍为 FLOP/s。单位检查是最简单也最有效的公式防错方法。若使用十进制 GB/s，应明确 1 GB=10^9 bytes；若使用 GiB/s，则 1 GiB=2^30 bytes。两者相差约 7.4%，足以改变边界附近的结论。",
+                "ridge point 是两个上界相等的位置：AI*=P_peak/BW。AI<AI* 时，带宽屋顶较低；AI>AI* 时，计算屋顶较低。这是模型中的几何分类，不等同于设备此刻的物理瓶颈。屋顶值通常代表理想峰值或特定压力测试的可持续上界，真实 kernel 还受指令组合、寄存器依赖、occupancy、同步、launch、缓存和功耗频率影响。",
+                "“Compute-bound”应作为有证据的诊断结论：工作量定义正确、存储层级流量可信、计算单元接近相应精度的可实现上界，而且降低流量或提高数据复用没有继续改善。若一个点既远低于带宽屋顶又远低于计算屋顶，更适合称为未解释/低效，而不是硬归类成某个屋顶受限。"
+              ],
+              "equations": [
+                {
+                  "label": "单级 Roofline",
+                  "mathml": "<mrow><msub><mi>P</mi><mi>attainable</mi></msub><mo>≤</mo><mi>min</mi><mo>(</mo><msub><mi>P</mi><mi>peak</mi></msub><mo>,</mo><msub><mi>AI</mi><mi>L</mi></msub><mo>×</mo><msub><mi>BW</mi><mi>L</mi></msub><mo>)</mo></mrow>",
+                  "explanation": "等号只在实现达到相应上界时成立；公式给的是上限，不是预测实际性能的回归方程。"
+                },
+                {
+                  "label": "算术强度转折点",
+                  "mathml": "<mrow><msub><mi>AI</mi><mo>*</mo></msub><mo>=</mo><mfrac><msub><mi>P</mi><mi>peak</mi></msub><msub><mi>BW</mi><mi>L</mi></msub></mfrac></mrow>",
+                  "explanation": "只有 P_peak 与 BW_L 属于同设备、同工作精度/口径和同一分析层级时才有可比性。"
+                }
+              ],
+              "workedExamples": [
+                {
+                  "title": "检查“瓶颈分类”是否有足够证据",
+                  "given": "某算子 AI=0.5 FLOP/byte，设备 HBM 带宽上界取 1 TB/s，理论计算峰值取 100 TFLOP/s；算子达到 0.3 TFLOP/s。",
+                  "steps": [
+                    "带宽屋顶=0.5×1 TB/s=0.5 TFLOP/s；计算屋顶=100 TFLOP/s。",
+                    "Roofline 上界为 0.5 TFLOP/s，所以 0.3 TFLOP/s 并未达到该屋顶。",
+                    "还需用 profiler 确认真实 DRAM 字节和带宽利用率；若 DRAM 带宽也远低于 1 TB/s，限制可能不是 HBM 带宽。"
+                  ],
+                  "conclusion": "这里可说“低算术强度使 HBM Roofline 较低，但测量未证明 HBM 已饱和”。这种精确措辞比直接贴上 memory-bound 标签更可靠。"
+                }
+              ]
+            },
+            {
+              "heading": "1.1.3 多级 Roofline：带宽屋顶不是只有一条",
+              "paragraphs": [
+                "GPU 有寄存器、共享内存、L1/L2 和 HBM 等不同层级。多级 Roofline 为不同层级分别建立 AI_L 与 BW_L：同一算法可能在 HBM→L2 流量上受限，却在 L2→SM 或共享内存访问上表现出另一组限制。随着工作集变小并能驻留在缓存中，物理流量和可持续带宽都会改变；因此不能把“张量总字节/时间”直接当作 HBM 带宽。",
+                "以重复调用一个向量 kernel 为例：首次访问可能从 HBM 取数据；若工作集适合 L2，后续调用可能主要由 L2 服务。此时按逻辑字节除以时间得到的 effective bandwidth 可能超过设备 HBM 标称带宽，并不意味着物理显存带宽被突破，而是流量统计层级与命名不匹配。报告应写“按算法字节计算的有效带宽”，同时给出 DRAM/L2 计数器作为物理证据。",
+                "多级模型仍是上界模型。缓存容量不等于可用容量，集合相联、其他流量、并发 kernel 和替换策略会改变命中率。对时间复用的估计要验证工作集大小、访问顺序、重复次数、缓存污染及计数器；不要只根据理论容量宣称某工作集一定完全驻留。"
+              ],
+              "table": {
+                "caption": "Roofline 层级口径对照",
+                "headers": ["分析界面", "AI 分母", "BW 的含义", "适用问题"],
+                "rows": [
+                  ["HBM↔L2", "穿越 HBM 接口的字节", "目标 SKU 的 DRAM 可持续带宽", "外部显存流量是否限制 kernel？"],
+                  ["L2↔SM", "穿越 L2 与 SM 侧接口的字节", "相应缓存路径的可持续带宽", "缓存供数/请求路径是否成为上限？"],
+                  ["寄存器/共享内存", "实现内部搬运或端口访问", "对应存储/执行资源能力", "tile 内搬运、bank/pipe 是否限制？"],
+                  ["算法级估算", "有效输入输出逻辑字节", "不可直接配物理带宽作严谨归因", "理论复用程度大致如何？"]
+                ]
+              }
+            },
+            {
+              "heading": "1.1.4 诊断程序：从假设到证伪",
+              "paragraphs": [
+                "第一步固定工作：写出输入输出、shape、stride、dtype、数学运算和允许误差。第二步建立理论账本：分别列 FLOPs、逻辑读写字节、launch 次数及可能的中间张量。第三步明确候选屋顶：精度匹配的计算峰值、选定内存层级的带宽，并记录来源。第四步测量真实时间并计算 achieved FLOP/s、effective bandwidth。第五步检查系统与计算 profiler 的证据，找出未被 Roofline 覆盖的瓶颈。",
+                "若点靠近带宽屋顶，尝试减少字节或提升复用，观察时间是否随传输量变化；若点靠近计算屋顶，尝试减少非计算指令、改善矩阵指令发射或提高有效并行度。若点远低于两类屋顶，检查 launch、同步、串行依赖、线程分歧、低 CTA 数、寄存器 spill、地址生成和 profiler replay 的影响。每次只检验一个主要假设，并记录反例。",
+                "Roofline 图上的点应绑定 workload 和实施版本：同一个 kernel 名称在不同 shape、batch、stride、数据类型、缓存状态或编译器版本下，不是同一个测量对象。若图中叠加理论 FLOPs 与计数器 FLOPs，需统一稀疏口径和 fused epilogue 计数；若纵轴用吞吐 token/s，则它不再是 FLOP/s Roofline，应标成服务性能图，不能混用坐标含义。"
+              ],
+              "commonErrors": [
+                "以峰值算力除以峰值带宽得到 ridge point 后，把它当作某个 GPU 在所有 kernel 上的真实分界线。",
+                "用逻辑张量字节数推算 HBM GB/s，却没有测 HBM 流量，也没有排除缓存命中。",
+                "把 achieved FLOP/s 低于峰值直接解释为算力单元未充分利用；可能是带宽、依赖、launch 或低并行度。",
+                "比较两个不同精度、不同稀疏口径的 % peak，或者把稀疏峰值与稠密工作量相除。",
+                "把 Roofline 上界当成 kernel 性能预测，承诺实际值必然达到屋顶。"
+              ]
+            },
+            {
+              "heading": "1.1.5 从 tile 复用推导 GEMM 算术强度",
+              "paragraphs": [
+                "算法级 GEMM 字节数把 A、B、C 各读写一次，是“完整矩阵在所选边界只传输一次”的理想估计。真实 CTA 只负责 C 的一个输出 tile。若该 tile 的尺寸为 M_t×N_t，沿 K 维处理完整 K，且假定 tile 所需 A、B 数据在目标层级各传入一次、C 累加器一直留在寄存器直到写回，则该 tile 完成约 2M_tN_tK FLOPs，输入输出字节约为 b(M_tK+KN_t+M_tN_t)，b 是元素字节数。",
+                "于是 tile 级 AI 约为 2M_tN_tK/[b(M_tK+KN_t+M_tN_t)]。当 M_t=N_t=T 且 K 很大时，输出写回项相对 A/B 输入逐渐变小，AI 趋近 T/b。对于 FP32、T=64，这个理想 tile 复用上限约为 16 FLOP/byte；它低于完整 1024 方阵在 A/B/C 各传一次时约 170.7 FLOP/byte 的全局算法估计，因为多个 CTA 可能重复请求 A 或 B tile。",
+                "这个推导揭示 tile 变大通常能提高数据复用，但它并不是“tile 越大越快”的证明。M_t、N_t 增大提高累加器数量和每 CTA 状态，可能增大寄存器、减少驻留 CTA；K 分块和 pipeline 会消耗 shared memory 与 barrier。数据究竟从 HBM 还是 L2 再利用，取决于 CTA 调度、缓存容量、地址复用和实现。公式需要绑定“每个字节跨越哪个层级”的假设。",
+                "要从 tile 级流量估算整次 GEMM 的 HBM 流量，必须考虑所有输出 tile 的 A/B 请求及跨 CTA cache reuse。不能简单把一个 tile 的 AI 当作整张矩阵的 HBM AI。若用 profiler 观察 L2 hit rate 高、DRAM bytes 下降，可以据此解释 HBM AI 高于 CTA 请求强度；反之，缓存冲突也可能令 DRAM 事务多于理想估计。"
+              ],
+              "equations": [
+                {
+                  "label": "单个 M_t×N_t 输出 tile 的工作量与理想字节数",
+                  "mathml": "<mrow><msub><mi>F</mi><mi>tile</mi></msub><mo>≈</mo><mn>2</mn><msub><mi>M</mi><mi>t</mi></msub><msub><mi>N</mi><mi>t</mi></msub><mi>K</mi><mo>,</mo><mspace width=\"0.5em\"/><msub><mi>D</mi><mi>tile</mi></msub><mo>≈</mo><mi>b</mi><mo>(</mo><msub><mi>M</mi><mi>t</mi></msub><mi>K</mi><mo>+</mo><mi>K</mi><msub><mi>N</mi><mi>t</mi></msub><mo>+</mo><msub><mi>M</mi><mi>t</mi></msub><msub><mi>N</mi><mi>t</mi></msub><mo>)</mo></mrow>",
+                  "explanation": "假设 C 初始值不读、累加器在本地保留到最后、目标层级上的 A/B 输入分别只传一次；实际物理流量应由目标层级计数器验证。"
+                },
+                {
+                  "label": "方形 tile 的长 K 极限",
+                  "mathml": "<mrow><msub><mi>AI</mi><mi>tile</mi></msub><mo>=</mo><mfrac><mrow><mn>2</mn><msup><mi>T</mi><mn>2</mn></msup><mi>K</mi></mrow><mrow><mi>b</mi><mo>(</mo><mn>2</mn><mi>T</mi><mi>K</mi><mo>+</mo><msup><mi>T</mi><mn>2</mn></msup><mo>)</mo></mrow></mfrac><mo>→</mo><mfrac><mi>T</mi><mi>b</mi></mfrac><mspace width=\"0.3em\"/><mtext>as</mtext><mspace width=\"0.3em\"/><mi>K</mi><mo>→</mo><mo>∞</mo></mrow>",
+                  "explanation": "T/b 是理想层级流量假设下的渐近值，不是硬件性能或 occupancy 上界。"
+                }
+              ],
+              "workedExamples": [
+                {
+                  "title": "64×64 FP32 输出 tile，K=1024",
+                  "given": "一个 CTA 计算 M_t=N_t=64、K=1024 的 GEMM 输出 tile；FP32 每元素 b=4 bytes；忽略 tile padding、事务放大与额外 epilogue。",
+                  "steps": [
+                    "tile FLOPs=2×64×64×1024=8,388,608 FLOPs。",
+                    "A tile 有 64×1024 个元素，B tile 有 1024×64 个元素，输出 C tile 有 64×64 个元素。",
+                    "理想字节数=4×(65,536+65,536+4,096)=540,672 bytes。",
+                    "AI_tile≈8,388,608/540,672≈15.52 FLOP/byte，K 越大越接近 64/4=16 FLOP/byte。"
+                  ],
+                  "conclusion": "若同一 A tile 被多个 N tile 复用或 B tile 被多个 M tile 复用，缓存层级流量可能改变；若累加器 spill 或输出额外读改写，流量也会上升。该数值只是在明确假设下的推导。"
+                }
+              ],
+              "table": {
+                "caption": "增大 tile 的收益与代价必须一起测",
+                "headers": ["增大维度", "潜在收益", "潜在代价 / 验证项"],
+                "rows": [
+                  ["M_t", "同一 A 子块供更多输出列复用", "accumulator/寄存器增加，CTA 数减少"],
+                  ["N_t", "同一 B 子块供更多输出行复用", "寄存器、共享内存布局与输出写回压力"],
+                  ["K 分块 / stage", "流水搬运和计算，复用 A/B", "共享内存、barrier、pipeline 启停气泡"],
+                  ["跨 CTA cache reuse", "减少重复 HBM 读取", "依赖调度/缓存，不可由 tile 公式保证"]
+                ]
+              }
+            },
+            {
+              "heading": "1.1.6 扩展 Roofline：launch 与并行度屋顶",
+              "paragraphs": [
+                "经典 Roofline 主要描述计算吞吐和内存带宽上界；它没有显式建模 kernel launch 固定成本、串行依赖、有限 grid 或调度开销。对短 kernel，这些因素可能远大于 FLOP 和字节对应的时间。若一段工作完成 F FLOPs，且不可避免的启动/依赖时间下界为 T0，则其平均吞吐必有 P=F/T≤F/T0。这个 launch ceiling 随问题规模 F 改变，不是固定的设备峰值线。",
+                "更一般地，可把多个独立资源屋顶写成 P≤min(P_compute, AI_HBM·BW_HBM, AI_L2·BW_L2, …, F/T0)。每项必须使用相同的 F、时间边界和兼容的工作量定义。若 T0 不是独立可测的固定启动延迟，而是系统调用、队列等待或依赖关键路径的合成量，就不应把它假装成普适常数。",
+                "并行度不足也可让实际吞吐远低于 roof。若 grid 只有少量 CTA，许多 SM 无法获得工作；提高 occupancy calculator 给出的单 SM occupancy 并不能创造更多 CTA。应检查总 CTA 数、每 SM 可调度 CTA、任务持续时间和尾部 wave。Wave 数常可用 ceil(CTA_total/CTA_resident_total) 粗略理解，但 CTA 执行时间不相等、资源共享和调度顺序会令该估计偏离。",
+                "因此诊断要先分开两类问题：资源吞吐上限（计算/带宽）与供给/串行上限（launch、grid、依赖、CPU 提交）。一个算子可能同时具有低 AI 和 launch-bound 特征：当工作很小时，带宽 roof 也许远高于实际吞吐，但 kernel 仍受固定启动时间限制。增加重复次数可以改善计时精度，却不会把单次真实延迟变成更低。"
+              ],
+              "equations": [
+                {
+                  "label": "加入启动/依赖时间下界后的扩展模型",
+                  "mathml": "<mrow><mi>P</mi><mo>≤</mo><mi>min</mi><mo>(</mo><msub><mi>P</mi><mi>compute</mi></msub><mo>,</mo><msub><mi>AI</mi><mi>HBM</mi></msub><msub><mi>BW</mi><mi>HBM</mi></msub><mo>,</mo><mfrac><mi>F</mi><msub><mi>T</mi><mn>0</mn></msub></mfrac><mo>)</mo></mrow>",
+                  "explanation": "T0 表示同一测量边界内必须支付、且无法与该工作重叠隐藏的时间下界；实际系统中的组成需用 trace 验证。"
+                },
+                {
+                  "label": "由目标吞吐反推工作量规模的 launch break-even",
+                  "mathml": "<mrow><mi>F</mi><mo>≥</mo><msub><mi>P</mi><mi>target</mi></msub><msub><mi>T</mi><mn>0</mn></msub></mrow>",
+                  "explanation": "当工作量显著小于此规模时，即便计算单元瞬时达到目标吞吐，也会被固定时间成本稀释。"
+                }
+              ],
+              "workedExamples": [
+                {
+                  "title": "同一 launch 延迟下，小工作量的吞吐上界",
+                  "given": "示例性启动/不可隐藏开销 T0=5 μs；某 kernel 做 50,000 FLOPs。",
+                  "steps": [
+                    "仅由固定时间得到 P_launch≤50,000/(5×10⁻⁶)=10×10⁹ FLOP/s，即 10 GFLOP/s。",
+                    "如果工作量扩大到 5×10⁸ FLOPs，而 T0 仍近似 5 μs，则该 ceiling 为 100 TFLOP/s；此时计算或带宽 roof 更可能先成为约束。",
+                    "5 μs 只是这个算例设定，不是 CUDA 的固定 launch latency；真实时间取决于 API 路径、系统状态、批量与计时边界。"
+                  ],
+                  "conclusion": "小 kernel 的低 TFLOP/s 不一定是低效指令或低带宽；先用基线空 launch、重复调用和系统 trace 分离固定成本。"
+                }
+              ],
+              "commonErrors": [
+                "把空 kernel launch 的某次观测当作所有 GPU、驱动和调用路径共有的常数。",
+                "把多次 kernel 放在一个计时区间后除以次数，再称为单请求端到端延迟。",
+                "忽略 grid 太小、尾部 wave 或 CPU 没有持续供给工作，转而只调 occupancy。",
+                "将扩展 Roofline 里不同边界测得的时间和吞吐拼在同一公式中。"
+              ]
+            }
+          ]
+        }
+      ],
+      "lab": {
+        "title": "实验 1A：建立向量加法与 GEMM 的 Roofline 账本",
+        "goal": "用同一张目标 GPU、同一软件环境，为两个算子分别计算算法级工作量、实测时间、有效吞吐，并将物理带宽证据与理论估算分开。",
+        "setup": [
+          "记录 GPU 完整型号、驱动、CUDA、PyTorch 版本；在可控的独占或低干扰环境运行。",
+          "下载本章配套脚本 assets/chapters/c01/benchmark_roofline.py；它使用预分配输出，保存批均值样本，并报告中位数、批均值分布的 P95、离散度。此 P95 不是批内单次调用的尾延迟。",
+          "先运行默认尺寸，再至少扫描三种向量长度和三组 GEMM 尺寸；形状不必相同，但所有结果需记录。"
+        ],
+        "commands": [
+          "python3 assets/chapters/c01/benchmark_roofline.py --n 1048576 --m 1024 --k 1024 --n-out 1024 --dtype fp32 --warmup 10 --repeats 25 --iterations 50 --seed 2026 --output c01-results.json"
+        ],
+        "steps": [
+          "执行 nvidia-smi 与 python 脚本的 --help，保存设备信息、命令行、随机种子和脚本 SHA-256。",
+          "脚本会先创建 CUDA context、分配输入并执行正确性检查，再做预热与稳态采样；这些准备工作不在 Event 样本内。若研究进程冷启动，请另用新进程 wall-clock 计时并在进程退出前同步，将其作为独立指标报告。",
+          "确认脚本输出的 correctness 检查通过；若错误，停止性能分析，先定位数值或边界问题。",
+          "对每种尺寸记录原始批均值毫秒样本、FLOPs、算法级字节、有效 GFLOP/s 或 GB/s；将中位数与批均值分布 P95 分开报告，不将其称作服务请求 P95。",
+          "用 Nsight Systems 检查是否存在意外同步、其他进程竞争或 launch 空洞；用 Nsight Compute 对选定代表 shape 检查 DRAM/L2 流量和计算指标。",
+          "绘制两类理论 Roofline 上界，并将有效吞吐点与物理计数器证据关联；标注未解释的差距。"
+        ],
+        "expected": [
+          "向量加法的算法级 AI 约为 1/12 FLOP/byte；GEMM 的 AI 随 tile 复用和维度增长，不应只凭一次读写估算等同于 HBM AI。",
+          "短工作负载可能由启动与计时分辨率主导；大工作集向量加法才更适合观察稳态带宽上限。",
+          "不同 GEMM shape 的 TFLOP/s 会变化；小矩阵可能并行度不足，大矩阵才可能接近相应精度的计算上界。"
+        ],
+        "acceptance": [
+          "单位换算可复算，FLOPs、逻辑字节和 profiler 物理字节分别列出。",
+          "结论至少包含一个被数据支持的瓶颈判断，以及一个被数据否定或尚不能确认的假设。",
+          "别人可使用相同命令和环境复现，不依赖图表手工编造性能点。"
+        ],
+        "limitations": "脚本测得的是 PyTorch 调用路径上的设备 Event 时间，不是隔离的硬件指令延迟；当 launch 很短时，Python 提交和队列供给也会影响时间线。脚本给出的算法级字节不等于硬件 HBM 计数器。"
+      },
+      "exercises": [
+        {
+          "question": "对 FP32 向量乘加 y[i]=a[i]*x[i]+b[i]，按一次乘法和一次加法计数，假设读 a、读 b、写 y、x 为广播标量并驻留寄存器，求每元素 FLOPs、最低字节数和 AI。",
+          "answer": "每元素 2 FLOPs。若 x 是标量且由每个线程复用，不计每个输出元素重复从显存加载 x，则流量是读 a、读 b、写 y，即 12 bytes/元素，AI=2/12=1/6 FLOP/byte。若 x 实际是长度 N 的向量，还需读 x，流量变为 16 bytes，AI=1/8。需按真实接口和缓存层级说明假设。"
+        },
+        {
+          "question": "某设备峰值 60 TFLOP/s、目标层级带宽 1.5 TB/s。计算 ridge point，并说明为何不能仅凭 AI=10 FLOP/byte 宣称 GEMM compute-bound。",
+          "answer": "ridge point=60×10^12/(1.5×10^12)=40 FLOP/byte。AI=10 小于 40，模型中的带宽屋顶较低；但只有在 AI 与 1.5 TB/s 对应同一层级、同一精度/峰值口径，并且物理流量和实测带宽支持时，才能进一步说实际 kernel 受该层级带宽限制。"
+        },
+        {
+          "question": "一个 kernel 的算法级有效带宽为 2.2 TB/s，而设备 HBM 峰值是 1.6 TB/s。给出两个合理解释和验证方法。",
+          "answer": "可能是反复执行后数据命中 L2，使有效字节不全穿越 HBM；也可能是算法字节统计、重复读写或时间边界有误。查看 DRAM/L2 计数器、扩大工作集、改变重复次数，并核对逻辑字节、缓存策略和计时范围。不能直接结论为硬件超过物理 HBM 峰值。"
+        },
+        {
+          "question": "一个点同时远低于计算和带宽屋顶，下一轮实验应如何选择？",
+          "answer": "先排除测量与工作定义错误，再用 Systems 检查 launch、同步、并发和设备空洞；随后用 Compute 看依赖、stall、寄存器 spill、执行管线及真实流量。选择一个证据最强的瓶颈假设做单变量实验，观察预测指标和总时间是否同时变化。"
+        }
+      ]
+    },
+    {
+      "id": "1.2",
+      "title": "延迟 / 吞吐 / 占用率 / % of peak 的定义与误用",
+      "purpose": "让性能数字有可比较的统计边界，并避免用单一比例替代原因分析。",
+      "sections": [
+        {
+          "heading": "1.2.1 延迟和吞吐必须成对、带边界报告",
+          "paragraphs": [
+            "延迟是一次指定工作从起点到终点的时间。起点可以是请求到达、CPU 发起 API、GPU stream 中的起始 event；终点可以是首个输出、kernel 完成或整条请求完成。这些不是同一个延迟。报告指标时要把端点写出来，否则“kernel latency 20 μs”可能实际只测到 host enqueue，也可能测到包含同步的完整调用。",
+            "吞吐是单位时间完成的有效工作量，可用 requests/s、tokens/s、images/s 或 FLOP/s 表示。必须给出时间窗、并发、batch、输入分布、输出长度和成功请求口径。批量增加通常可能提高总吞吐，却使单请求排队时间或尾延迟上升；高吞吐本身不代表满足在线服务的 P99 SLO。",
+            "闭环压测通常维持固定并发数：请求越慢，客户端发起新请求越少，可能掩盖系统已经过载。开放环压测按预定到达率持续发请求，更容易观察排队增长，但需防止生成器本身成为瓶颈。对推理服务应同时报告负载模型、并发/到达率、TTFT、ITL 或 TPOT、P50/P95/P99、吞吐和错误率。"
+          ],
+          "equations": [
+            {
+              "label": "吞吐率",
+              "mathml": "<mrow><mi>X</mi><mo>=</mo><mfrac><mi>Q</mi><mi>T</mi></mfrac></mrow>",
+              "explanation": "Q 必须是有效完成量；失败、丢弃和未满足质量条件的输出不应被算作成功工作。"
+            },
+            {
+              "label": "Little 定律（稳定系统的平均量关系）",
+              "mathml": "<mrow><mi>L</mi><mo>=</mo><mi>λ</mi><mi>W</mi></mrow>",
+              "explanation": "L 为系统内平均请求数，λ 为长期平均到达率，W 为平均逗留时间；适用前提是系统处于稳定状态且统计边界一致。"
+            }
+          ],
+          "table": {
+            "caption": "服务性能指标定义与必填上下文",
+            "headers": ["指标", "建议定义", "必须同时给出"],
+            "rows": [
+              ["Kernel 延迟", "GPU 时间线上指定 kernel 的执行区间", "shape、stream、计时器、重复次数"],
+              ["API 延迟", "host 调用起点到约定完成点", "是否包含同步、分配、算法选择"],
+              ["TTFT", "请求到首个可见输出 token", "排队、输入长度、并发和流式策略"],
+              ["ITL / TPOT", "相邻输出 token 的时间或其平均", "统计方式、输出长度分布、P95/P99"],
+              ["Tokens/s", "统计窗口内有效输出 token / 秒", "总 token 口径、成功请求数、SLO 与并发"]
+            ]
+          },
+          "commonErrors": [
+            "把 CPU 函数返回时间叫作 GPU kernel latency，而调用只是异步排队。",
+            "只报告平均延迟，隐藏尾部请求、冷启动和偶发编译/缓存未命中。",
+            "吞吐使用输出 token 总量，延迟却用成功请求子集；两种统计总体不一致。",
+            "用固定并发闭环测试的吞吐结论推断开放环峰值容量。"
+          ]
+        },
+        {
+          "heading": "1.2.2 Occupancy 是资源驻留比例，不是忙碌比例",
+          "paragraphs": [
+            "GPU occupancy 通常指某 SM 上活跃 warp 数相对于该 SM 架构可支持的最大 warp 数的比例。理论 occupancy 根据每线程寄存器、每 CTA 共享内存、线程数和硬件上限计算；实际 occupancy 还受到 grid 尺寸、尾部 CTA、调度状态和资源分配粒度影响。不同 profiler 对“achieved occupancy”的采样/汇总定义应查对应版本文档。",
+            "高 occupancy 可能帮助隐藏长延迟：一个 warp 等待内存时，调度器可切换到另一个就绪 warp。但提高 occupancy 不是最终目标。更大的 tile、更多寄存器可增加数据复用或指令级并行，从而降低 occupancy 却提高吞吐；反过来，强行限制寄存器可能造成 spill，把局部状态写入 local memory，反而增加流量。要看执行时间、stall 和资源变化的因果链。",
+            "occupancy 也不等于 SM 利用率、Tensor Core 利用率或内存带宽利用率。100% occupancy 的 kernel 仍可能因依赖链而没有有效指令可发射；低 occupancy 的大型矩阵乘也可能让计算管线充分工作。occupancy 是解释调度能力的一个条件，不是性能评分。"
+          ],
+          "table": {
+            "caption": "容易混淆的“利用率”术语",
+            "headers": ["指标", "粗略回答的问题", "不能推出"],
+            "rows": [
+              ["理论 occupancy", "资源约束下最多可驻留多少 warp？", "这些 warp 正在忙、或指令效率高"],
+              ["Achieved occupancy", "测量区间里平均有多少活跃 warp？", "执行单元或带宽已饱和"],
+              ["SM active / busy", "采样区间中 SM 是否有工作？", "有用工作占比、指令吞吐接近峰值"],
+              ["Tensor pipe 利用", "特定矩阵管线是否有指令活动？", "矩阵结果正确或整个 kernel 没有其他瓶颈"],
+              ["Memory throughput %", "某层级实测流量相对所选峰值的比例", "实际字节数口径与理论峰值一定可比"]
+            ]
+          }
+        },
+        {
+          "heading": "1.2.3 % of peak 的分子、分母和精度口径",
+          "paragraphs": [
+            "计算效率常写作 achieved FLOP/s ÷ peak FLOP/s，但这个比例只有在分子分母口径相同才有意义：FP32 对 FP32、FP16 对匹配的 FP16 路径、稠密对稠密，且说明累加精度、Tensor Core 使用、时钟/功耗状态及是否启用结构化稀疏。峰值规格可能是理论峰值，并假设特定指令形态和时钟；应用不一定能使用全部峰值。",
+            "带宽百分比同理：分子是测得的某层级物理字节/时间，分母是该层级在该设备和条件下的可比上界。用逻辑有效字节除时间得到的是 effective bandwidth，应清楚标记，不能和 HBM 控制器带宽百分比直接混写。",
+            "跨 GPU、跨版本比较时，单一 % peak 可能掩盖绝对能力、成本和服务质量。工程报告应保留原始时间、绝对吞吐、硬件型号、精度与负载；归一化百分比仅作为辅助解释。"
+          ],
+          "workedExamples": [
+            {
+              "title": "同一 kernel 的 occupancy 上升但变慢",
+              "given": "配置 A 理论 occupancy 50%、运行 100 μs；配置 B 理论 occupancy 75%、运行 112 μs。",
+              "steps": [
+                "先确认两次运行 shape、编译选项、时钟和计时范围一致，结果差异超过噪声。",
+                "检查 B 是否降低每线程寄存器但出现 local load/store，或改变 tile 造成共享内存冲突/额外指令。",
+                "查看 stall、有效吞吐和关键管线指标，再用单变量回退验证因果。"
+              ],
+              "conclusion": "不能只凭 occupancy 说 B 更优；已观测到的主指标是 B 延迟增加，occupancy 只是解释线索。"
+            }
+          ]
+        }
+      ],
+      "lab": {
+        "title": "实验 1B：一张指标卡讲清一个性能结果",
+        "goal": "为相同实现分别记录微基准 latency 和固定负载吞吐，并把 occupancy、有效带宽与 % peak 作为不同指标。",
+        "steps": [
+          "选择一个短 kernel 和一个足够长的 kernel；声明调用起止边界、stream、dtype、shape 和误差容限。",
+          "记录 cold start、warm steady-state、单次延迟和批量吞吐；不得用一种时间替代全部指标。",
+          "从 profiler 导出 occupancy、寄存器、shared memory、实际 DRAM/L2 字节以及相关执行单元指标。",
+          "按分子/分母重算 bandwidth utilization 和 compute % peak；对无匹配峰值或不一致字节口径的指标标注 N/A。",
+          "为一个指标提出可证伪的性能假设，做 A/B 单变量实验，保存 raw samples 与编译产物。"
+        ],
+        "acceptance": [
+          "指标卡能让读者识别端点、单位、统计对象和 peak 来源。",
+          "明确指出 occupancy 不代表忙碌度，且没有根据单一比例下结论。",
+          "服务场景报告至少包含 P50/P95/P99、吞吐、负载模型和错误率。"
+        ]
+      },
+      "exercises": [
+        {
+          "question": "一个 batch 请求平均服务时间 40 ms、稳定吞吐 100 request/s。依据 Little 定律，系统内平均请求数约为多少？说明不满足稳定条件时能否直接使用。",
+          "answer": "L=λW=100 request/s×0.040 s=4 requests。若请求队列持续增长、到达率长期高于服务率，系统不稳定，不能把有限窗口计算出的关系当作稳定系统平均值。"
+        },
+        {
+          "question": "两个优化版本 A、B 的中位 latency 分别为 100 μs 和 96 μs，但 P99 分别为 130 μs 和 180 μs。在线服务应如何评价？",
+          "answer": "B 的中位数改善 4%，但尾延迟显著恶化；若 SLO 看 P99，B 可能不可接受。应增加原始请求分布、负载模型、排队和错误率分析，判断是否因编译/缓存/资源竞争产生长尾，而不能只选较低中位数。"
+        }
+      ]
+    },
+    {
+      "id": "1.3",
+      "title": "Benchmark 方法论：预热、同步、方差、shape 扫描",
+      "purpose": "让实验结论可复现、误差可估计，并确保计时器测量的是声明的对象。",
+      "sections": [
+        {
+          "heading": "1.3.1 冷启动、稳态与被测边界",
+          "paragraphs": [
+            "第一次调用可能包含 Python 导入、CUDA context 初始化、JIT 编译、kernel 模块加载、内存池扩容、算法选择和缓存冷启动。稳态 kernel 时间则希望只描述重复执行时的设备路径。这些成本对短命任务、serverless 或动态 shape 服务同样重要，因此不能简单删除；应分开测量并按目标场景决定是否计入。",
+            "每份 benchmark 至少声明：设备和可见 GPU、驱动/CUDA/框架/编译器版本、源代码 commit、完整命令、输入 shape/dtype/stride/layout、随机种子、精度与容差、线程/stream、预热次数、重复次数、计时方式、同步点、统计方法及并发环境。保存原始样本，不只保存平均值或截图。",
+            "预热目的不是“让数字更好看”，而是明确排除或覆盖一次性路径。若比较 JIT 实现与预编译库，需同时报告首次执行和 steady state；如果服务每个 shape 只运行一次，编译成本必须进入 break-even 分析。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c01-benchmark.svg",
+            "alt": "Benchmark 实验流程依次为固定设备环境、校验正确性、区分冷启动和预热、随机交错采样、汇总不确定性、用 profiler 解释。",
+            "caption": "先定义协议和正确性，再采样和剖析；profiling 数据用于解释，不替代低干扰的正式计时。"
+          },
+          "table": {
+            "caption": "实验协议字段与复现实例",
+            "headers": ["字段", "记录样例", "遗漏会造成的问题"],
+            "rows": [
+              ["环境", "GPU SKU、驱动、CUDA、框架、功耗状态", "同名设备或版本并非同一条件"],
+              ["输入", "shape、dtype、stride、对齐、随机种子", "路径可能发生算法或 kernel 切换"],
+              ["时间边界", "CUDA Event 同 stream，计 100 次稳态调用", "host enqueue 可能被误当设备完成"],
+              ["统计", "原始样本、median、P95、min/max", "均值会掩盖长尾或离群扰动"],
+              ["干扰", "进程、温度、时钟、后台任务、MIG 状态", "A/B 顺序可能与频率变化混杂"]
+            ]
+          }
+        },
+        {
+          "heading": "1.3.2 CUDA Event、Host Timer 与计时粒度",
+          "paragraphs": [
+            "CUDA kernel launch 通常异步返回 host。直接用 time.perf_counter 包住 Python 调用，只测到提交开销而未必等到设备完成。若要测单 stream 上一段设备工作，可在同一 stream 中 record start event、提交工作、record stop event，再同步 stop event 并读取时间；不要把 start/stop 放在无依赖的不同 stream。",
+            "对极短 kernel，Event 分辨率、事件本身、launch overhead 和重复执行次数会影响测量。将多次调用放在两个 event 之间可摊薄计时开销，但 host 若不能足够快地提交，设备时间线可能出现空隙。CUDA Graph replay 能降低重复 launch 的 host 影响，但回答的是图回放路径，不是普通逐次 dispatch。两种结果要分别命名和报告。",
+            "同步位置也会改变被测对象。每次迭代后 cudaDeviceSynchronize 会阻止 pipeline 和并发，适合某些单次完成延迟测量，却不代表生产吞吐。整段结束后同步更适合批量测量，但要确认其他 stream 的工作是否在计时边界内。优先让事件和依赖都位于明确的 stream，使用系统时间线检查计时区间。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c01-timeline.svg",
+            "alt": "Host enqueue 与 GPU stream 时间线对比：host 调用先返回，GPU kernel 之后执行；CUDA events 放在同一 stream 中标记设备工作区间。",
+            "caption": "Host 返回时间不等于设备完成时间。Event 测量必须依赖目标 stream 的执行顺序。"
+          },
+          "commonErrors": [
+            "不做同步就用 host wall clock 计时异步 launch，得到的是提交时间。",
+            "每个微小 kernel 单独做全设备同步，破坏了并发并把同步成本混入结果。",
+            "把 graph replay 时间与 eager launch 时间当同一种路径直接比较。",
+            "测量时运行 Nsight Compute replay，却把该结果当无 profiler 正式性能。"
+          ]
+        },
+        {
+          "heading": "1.3.3 方差、分位数和 A/B 顺序",
+          "paragraphs": [
+            "GPU 计时会受时钟变化、热状态、功耗限制、操作系统调度、后台进程、缓存状态、编译和采样器干扰。单次读数不足以支持通常的性能结论。保存样本序列，给出中位数和分位数；若比较差距很小，还应给置信区间或成对差值分布，并检查差异是否超出测量噪声。",
+            "建议对 A/B 候选交错或随机化顺序，而不是连续先测 A 再测 B；否则温度和频率漂移会和候选版本相关联。成对实验可在相同环境和接近时间窗口下计算差值/比值，再对这些成对样本做统计。异常样本不能因为“看起来不好”就删除；只有发现明确的非代表性事件（如另一进程抢占）并预先规定排除规则，才能剔除并保留记录。",
+            "P95/P99 的稳定估计需要足够多样本，且观测窗口覆盖真实运行变异。30 个样本的 P99 只是最大值附近的粗略统计，不应伪装成可靠的服务尾延迟。微基准可报告中位数与离散程度；在线请求尾分位应通过足量真实请求、清楚的负载协议和时间窗口评估。"
+          ],
+          "table": {
+            "caption": "选择统计量时要说明的边界",
+            "headers": ["统计量", "用途", "警告"],
+            "rows": [
+              ["Median", "稳健描述典型样本", "不描述尾部或慢请求风险"],
+              ["P95/P99", "观察慢样本分布", "样本量不足时分位数不稳定"],
+              ["Mean / Std", "适合近似对称的随机波动分析", "极端长尾会拉偏均值和标准差"],
+              ["成对 A/B 差值", "控制同一时段环境漂移", "配对方案和候选顺序需预先设计"],
+              ["置信区间", "表示估计不确定性", "方法假设和独立样本条件要匹配"]
+            ]
+          }
+        },
+        {
+          "heading": "1.3.4 Shape 扫描比“挑一个大矩阵”更接近真实系统",
+          "paragraphs": [
+            "性能通常不是 shape 的平滑函数：对齐边界、tile 尾块、算法切换、batch、序列长度、缓存容量、图捕获以及 kernel launch 数都会造成拐点。扫描时至少覆盖小/中/大工作集，尾块与整 tile、连续与非连续布局、代表性 dtype、目标服务常见 batch 和长序列。不要只保留最快形状。",
+            "画出 latency 和吞吐随 shape 的曲线，并为每个点保存编译/算法选择结果。热态与冷态应分开；若某形状触发重编译或 workspace 申请，应将其标识。报告中位数和长尾，同时记录失败、OOM、精度不合格和 fallback，而不是只展示成功最快点。",
+            "Microbenchmark 可以验证 kernel 局部假设，但无法替代服务级压力测试。建议建立三层证据：算子微基准（局部上限）、模型回放（真实图与 shape）、线上负载或影子流量（队列与 SLO）。三者一致时，性能结论的外推才更可信。"
+          ]
+        },
+        {
+          "heading": "1.3.5 不确定性、置信区间与样本独立性",
+          "paragraphs": [
+            "重复测量的目的不仅是获得一个更稳定的平均数，更是量化“我们对差异有多确定”。假设 A/B 的每一对样本来自相近时间、相同 shape 与相同计时协议，可定义 d_i=log(t_A,i/t_B,i)。对 d_i 求中位数或均值，再对成对样本做 bootstrap 重采样，可得到比值估计的置信区间。若区间跨过 0（比值区间跨过 1），现有样本不足以证明稳定提升；这不等于两实现完全相同，只表示证据还不够。",
+            "Bootstrap 重采样以已有样本代表未来测量分布，因此不能修复系统性偏差：如果 A 总在低温时测、B 总在热机后测，重采样只会给出错误协议下的精确区间。先控制配对、顺序和环境，再做统计。连续的 GPU 测量样本常有时间相关性；若时钟/温度缓慢漂移，逐个样本当作独立同分布会低估不确定性。可分多个独立 session，报告 session 间差异，或按时间 block 重采样，而不是把数百个紧邻 event 当数百个完全独立实验。",
+            "本章脚本每个 sample 包含 iterations 次调用，最终除以 iterations 得到“每次调用的批平均设备时间”。它的 P95 是这些批平均数的第 95 百分位，不是单个请求 latency 的 P95，也不是 50 次内部调用的单次尾延迟。迭代内样本会被平均，短时长尾被平滑；因此报告必须携带统计单位，不能只写一个含糊的 P95。",
+            "统计显著性也不等于工程重要性。相对提升 0.2% 即使置信区间不跨零，如果部署复杂度、回归风险和功耗成本更高，也未必值得。反过来，置信区间较宽但潜在收益巨大，可以通过更合理的实验设计增加有效信息。事先定义最小有意义改善阈值、停止规则和异常排除规则，避免测到满意为止。"
+          ],
+          "equations": [
+            {
+              "label": "成对对数速度比",
+              "mathml": "<mrow><msub><mi>d</mi><mi>i</mi></msub><mo>=</mo><mi>ln</mi><mo>(</mo><mfrac><msub><mi>t</mi><mrow><mi>A</mi><mo>,</mo><mi>i</mi></mrow></msub><msub><mi>t</mi><mrow><mi>B</mi><mo>,</mo><mi>i</mi></mrow></msub></mfrac><mo>)</mo></mrow>",
+              "explanation": "d>0 表示 B 更快（t_A/t_B>1）；d<0 表示 A 更快。配对条件应在采样前定义。"
+            },
+            {
+              "label": "Bootstrap 区间的重采样思想",
+              "mathml": "<mrow><msub><mi>CI</mi><mrow><mn>95</mn><mo>%</mo></mrow></msub><mo>=</mo><mo>[</mo><msub><mi>q</mi><mrow><mn>2.5</mn><mo>%</mo></mrow></msub><mo>(</mo><msup><mi>θ</mi><mo>*</mo></msup><mo>)</mo><mo>,</mo><msub><mi>q</mi><mrow><mn>97.5</mn><mo>%</mo></mrow></msub><mo>(</mo><msup><mi>θ</mi><mo>*</mo></msup><mo>)</mo><mo>]</mo></mrow>",
+              "explanation": "θ* 是对样本有放回重采样后每次计算出的统计量；区间方法、重采样单位和样本相关结构必须报告。"
+            }
+          ],
+          "table": {
+            "caption": "实验重复与统计解释",
+            "headers": ["采样对象", "可以解释什么", "不可以直接解释什么"],
+            "rows": [
+              ["单次 Event 内的调用", "指定 stream 中一段设备工作耗时", "服务请求排队与 P99"],
+              ["批内多次调用的均值", "降低计时器噪声后的平均单次设备时间", "批内单次延迟长尾"],
+              ["多批重复的分布", "批均值随运行变化的稳定性", "每个内部调用的独立分布"],
+              ["多个独立 session", "跨时段/启动条件的可重复性", "所有部署环境的普遍保证"],
+              ["服务请求 trace", "真实负载下的延迟分布和排队", "隔离的单 kernel 执行时间"]
+            ]
+          },
+          "workedExamples": [
+            {
+              "title": "置信区间跨越“无变化”",
+              "given": "配对速度比 t_A/t_B 的 bootstrap 95% 区间为 [0.98, 1.07]。",
+              "steps": [
+                "比值 1 表示 A/B 时间相同；区间同时包含小幅退化 0.98 和最高约 7% 提升 1.07。",
+                "当前数据不能排除无变化，也不能排除具有工程意义的改善。",
+                "检查配对、干扰与样本相关性；再根据最小有意义提升决定增加独立 session 或接受证据不足。"
+              ],
+              "conclusion": "不要把区间上限当作已实现加速，也不要只因为点估计大于 1 就宣称候选胜出。"
+            }
+          ]
+        }
+      ],
+      "lab": {
+        "title": "实验 1C：可复现 benchmark 与 shape 扫描",
+        "goal": "运行本章脚本，验证计时边界和正确性，建立可审阅的原始数据集。",
+        "steps": [
+          "记录 nvidia-smi、torch.version.cuda、torch.__version__、GPU 名称、随机种子和脚本 SHA-256。",
+          "先运行默认参数；不要将首次 CUDA 初始化样本加入稳态统计。",
+          "分别增加 --n、--m 等参数扫描短/中/大输入，记录连续与非连续输入（扩展实验）。",
+          "对目标 shape 交错运行两个实现版本，每个版本保存原始 Event 采样与命令行。",
+          "运行 Nsight Systems 查看 API 与设备活动；再用 Nsight Compute 对代表性 kernel 进行资源和流量分析。",
+          "附上脚本输出、环境、图表和解释；脚本的 P95 是每批迭代均值的分位数，不是请求长尾；写明计时是否用 GPU Event、Host Timer 或 Graph Replay。"
+        ],
+        "acceptance": [
+          "脚本 correctness check 通过；若失败，先停止性能对比。",
+          "报告区分 context/JIT 首次成本和稳态数据；未把 Python 提交时间误称 kernel 时间。",
+          "至少一个测量差异能由 profiler 时间线或资源指标解释，或明确标为未知。"
+        ],
+        "limitations": "不同 GPU/驱动/框架版本的计时分布可能不同。本章脚本不锁频、不隔离设备、不自动校正环境干扰，也不替代生产服务的负载生成器。"
+      },
+      "exercises": [
+        {
+          "question": "一个 CUDA kernel launch 的 Python 函数返回耗时 8 μs，但 Event 测得设备执行 60 μs。两个数字是否矛盾？",
+          "answer": "不矛盾。host API 通常异步提交；8 μs 可能主要是提交和调度开销，60 μs 是 event 所包围的设备时间。需检查 event 所在 stream、起止位置和是否包含前序工作。"
+        },
+        {
+          "question": "为何小 kernel 要报告 eager 和 CUDA Graph 两种结果？",
+          "answer": "Eager 包含逐次 host dispatch，Graph replay 减少重复 launch 的 host 成本。二者对应不同执行路径；分别用于回答普通调用路径和图回放路径的性能，不能只选快者宣称 kernel 更快。"
+        },
+        {
+          "question": "连续测试 A 的 100 次再测试 B 的 100 次，可能引入什么偏差？",
+          "answer": "设备温度、时钟、功耗、后台负载和缓存状态随时间变化，可能与候选版本顺序相关。交错/随机顺序并做成对比较，可减小但不能完全消除这种混杂。"
+        }
+      ]
+    },
+    {
+      "id": "1.4",
+      "title": "端到端 vs 单算子：如何归因",
+      "purpose": "让局部微基准优化能正确映射到请求延迟、吞吐和真实关键路径。",
+      "sections": [
+        {
+          "heading": "1.4.1 端到端不是 kernel 时间的简单总和",
+          "paragraphs": [
+            "完整请求可能经历网络接入、队列等待、tokenize、CPU 调度、数据搬运、多个 GPU kernel、集合通信、同步、采样、解码和输出传输。若不同 stream 或 CPU/GPU 阶段重叠，trace 中各区间的持续时间相加会重复计算同一墙钟时间；请求总延迟取决于依赖图上的关键路径，而不是所有工作区间长度的总和。",
+            "首先用 Nsight Systems 或框架 profiler 看时间线：API 调用何时提交、kernel 在哪个 stream 执行、是否有空洞、memcpy/collective 是否重叠、同步点是否让设备停顿。随后选关键路径上占比高的 kernel，用 Nsight Compute 做详细分析。先用 Systems 找“哪段值得看”，再用 Compute 回答“这段为什么慢”，通常比直接对所有 kernel 做重型 profiling 更高效。",
+            "Profiler 本身可能增加开销、触发 replay、改变时序或降低并发。正式性能数字要在低干扰条件下重新测；Profiler trace 的作用是解释结构和瓶颈，不自动等于服务 wall time。"
+          ],
+          "figure": {
+            "src": "assets/chapters/c01-critical-path.svg",
+            "alt": "三个阶段在不同 stream 和 CPU 时间线上部分重叠，红色依赖链标出请求墙钟时间的关键路径；所有 kernel 时长相加大于端到端延迟。",
+            "caption": "端到端 latency 是依赖图关键路径上的墙钟时间。并发区间不能把每个 kernel 的 duration 简单求和。"
+          }
+        },
+        {
+          "heading": "1.4.2 Amdahl 定律：先算优化上限，再写代码",
+          "paragraphs": [
+            "设目标边界内某部分占原始关键路径比例 f，该部分加速 s 倍，其他工作不变，则总加速比 S=1/((1−f)+f/s)。当 s 无限大时，S_max=1/(1−f)。这条定律揭示优化优先级：耗时占比小的部分，即使局部加速巨大，也可能几乎不改变总时延。",
+            "这一估算只在工作负载、执行次序和其他阶段不变时成立。实际优化可能减少临时张量、改变 kernel 融合、引起排队变化或暴露新瓶颈；这些会改变 f。并发 trace 下的累计 kernel time 不一定等于关键路径时间，因此 f 应从对应请求的依赖/时间线测得。",
+            "吞吐优化还需区分单请求 latency 与稳态服务容量。增加并发可提升设备利用率和吞吐，但也增加排队及尾延迟；Batching 可能同时改变算子 shape 和每请求成本。Amdahl 用于估算局部时间优化上限，不涵盖队列稳定性、请求调度或SLO变化。"
+          ],
+          "equations": [
+            {
+              "label": "Amdahl 定律",
+              "mathml": "<mrow><mi>S</mi><mo>=</mo><mfrac><mn>1</mn><mrow><mo>(</mo><mn>1</mn><mo>−</mo><mi>f</mi><mo>)</mo><mo>+</mo><mfrac><mi>f</mi><mi>s</mi></mfrac></mrow></mfrac></mrow>",
+              "explanation": "f 是原始总时间中被优化部分占比，s 是该部分局部加速比。分母各项都相对于原始总时间归一化。"
+            },
+            {
+              "label": "完全消除该部分的理论上限",
+              "mathml": "<mrow><msub><mi>S</mi><mi>max</mi></msub><mo>=</mo><mfrac><mn>1</mn><mrow><mn>1</mn><mo>−</mo><mi>f</mi></mrow></mfrac></mrow>",
+              "explanation": "仅表示其他工作完全不变的理想上限，不是实施优化后的保证。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "优化 20% 关键路径，局部快 2 倍",
+              "given": "某算子占请求关键路径 20%，将算子本身加速 2 倍。",
+              "steps": [
+                "归一化原始请求时间为 1；剩余工作为 0.8。",
+                "优化后该算子耗时为 0.2/2=0.1。",
+                "新总时长为 0.8+0.1=0.9，整体加速为 1/0.9≈1.111。"
+              ],
+              "conclusion": "局部 2× 只带来约 11.1% 总时延改善；应依据完整请求回归确认收益，而不是把局部比率写成端到端提升。"
+            },
+            {
+              "title": "有重叠时不能把 kernel durations 相加",
+              "given": "Kernel A 与 B 同时开始；A 运行 10 ms，B 运行 8 ms，因此 B 的 8 ms 完全落在 A 的区间内；关键依赖要求 A 和 B 都完成后再执行 3 ms 的 C。",
+              "steps": [
+                "若 A、B 同时开始，二者并行区间墙钟时长约为 max(10,8)=10 ms（假设没有资源争用导致延长），其中 8 ms 工作重叠。",
+                "C 依赖两者都完成，故此段关键路径约 10+3=13 ms。",
+                "简单求和得到 10+8+3=21 ms，会把重叠的 8 ms 重复计算。"
+              ],
+              "conclusion": "实际 trace 还需考虑启动时间、资源竞争、stream 依赖和同步；图中数字只说明关键路径计算方式。"
+            }
+          ],
+          "table": {
+            "caption": "从服务时间线选择优化对象",
+            "headers": ["现象", "优先验证", "不要直接推出"],
+            "rows": [
+              ["GPU 有长空洞", "host 提交、同步、队列/数据依赖", "某个 kernel 算力不足"],
+              ["单 kernel 慢且占关键路径", "Compute profiler、资源和指令", "理论峰值规格必然可达"],
+              ["kernel 累计时长下降但请求不变", "并行重叠、排队、CPU/网络阶段", "微基准结果一定错误"],
+              ["吞吐上升但 P99 恶化", "队列、并发、batch 与调度策略", "总吞吐优化成功"],
+              ["CPU trace 很忙、GPU 饿料", "Python dispatch、线程池、同步调用", "GPU kernel 必须重写"]
+            ]
+          }
+        },
+        {
+          "heading": "1.4.3 归因实验必须维持真实输入与质量约束",
+          "paragraphs": [
+            "微基准常使用固定随机输入、预分配张量和单一 shape；真实模型可能有动态 shape、非连续 layout、padding、KV cache、不同序列长度和量化误差。把 microbenchmark 结果外推到模型前，应使用真实调用路径重放，并验证数值输出、任务质量和请求延迟分布。",
+            "性能优化后要做逐层对照：局部 kernel 时间是否变化；该操作在请求关键路径的占比是否变化；整体请求的 TTFT/ITL/P99 和吞吐是否变化；任何质量/精度约束是否仍通过。若只观察最终请求变化，噪声可能掩盖原因；若只观察 kernel，则可能漏掉转换、同步和编译开销。",
+            "做归因时保留同设备、同负载、同软件和同 SLO 的 baseline；如果版本变更同时改变 batch、输入分布、并发或精度，结果不能归因于单项 kernel 优化。对于多变量系统，可用分阶段实验：先隔离单项机制，再做组合验证，最后用真实服务负载重新测。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "实验 1D：从请求时间线找到真正的关键路径",
+        "goal": "用低开销请求级计时和系统级 trace 分开回答“总时间多少”“哪段在关键路径”“局部优化是否转化为 SLO 收益”。",
+        "steps": [
+          "选取一组固定请求和真实模型调用；记录输入/输出长度、batch、并发、SLO 和随机种子。",
+          "先在无 profiler 条件下测量请求 P50/P95/P99、TTFT、ITL 和吞吐，重复至少多个稳定窗口。",
+          "采集 Nsight Systems 或框架时间线，标记 CPU、GPU、copy、collective、同步和 stream 依赖；识别关键路径，不把区间时长简单相加。",
+          "对关键 kernel 用 Nsight Compute 做定点分析，注意 profiler 采集与正式计时分离。",
+          "计算 Amdahl 理论上限，优先实现一个针对主导段的可检验优化。",
+          "在相同请求、相同 SLO 和相同并发条件下重测；同时回归数值质量、错误率和尾延迟。"
+        ],
+        "acceptance": [
+          "能从 trace 解释端到端墙钟延迟，并区分关键路径时间和重叠工作总和。",
+          "给出局部加速到端到端理论收益的推导，以及实际测量差异的可能原因。",
+          "优化后至少报告总延迟、吞吐、尾分位和质量门，不只展示 kernel microbenchmark。"
+        ]
+      },
+      "exercises": [
+        {
+          "question": "一个算子占请求时间 5%，即使无限快，端到端理论最大加速是多少？",
+          "answer": "S_max=1/(1−0.05)=1.0526，约 5.26% 的加速上限。若投入巨大而收益上限很小，应先验证是否还有减少其他成本的机会。"
+        },
+        {
+          "question": "Profiler 显示所有 GPU kernel duration 总和为 200 ms，但请求延迟只有 130 ms，是否必然有计时 bug？",
+          "answer": "不必然。多个 stream 上的 kernel 可以并行重叠，累计执行时长可大于墙钟关键路径。检查 trace 中并发、依赖、同步和请求时间戳边界；但若请求范围或 profiler 统计窗口不同，也可能是测量边界问题。"
+        }
+      ]
+    },
+    {
+      "id": "1.5",
+      "title": "成本模型：每百万 token 成本、每卡年化 ROI",
+      "purpose": "将设备性能转成满足质量和延迟约束的单位服务成本，并识别利用率、冗余和账期口径。",
+      "sections": [
+        {
+          "heading": "1.5.1 成本分子和有效 token 分母",
+          "paragraphs": [
+            "最简单的每百万输出 token 计算，是在同一统计周期内用服务总成本除以成功生成的有效输出 token，再乘 10^6。若一张卡的有效服务吞吐是 X tokens/s、设备小时价为 c，且周期内服务持续运行，则每百万 token 的设备成本约为 10^6×c/(3600X)。若一服务实例使用 G 张卡，分子还要乘 G；若 X 已是整组 G 张卡实测的集群 tokens/s，则不能再次乘卡数。",
+            "公式里的 X 必须是满足目标模型、精度、输出质量、请求分布、并发和 SLO 的实际有效吞吐，而非理论峰值或一个孤立 GEMM 的峰值。失败请求、被丢弃请求和未通过质量门的输出不应算作有效分母；重试、空闲、排队和故障切换成本则应计入相应分子或吞吐周期。",
+            "Prefill 和 Decode 可能由不同的瓶颈、批量与资源比例主导。若两阶段有独立池，应分别计成本；若共用资源，则按实际账单和有效 token 分配。输入 token 与输出 token 的单位成本也可能不同，且云端计费方案常有输入/输出差异，业务报告不能只给一个未经定义的“token 成本”。"
+          ],
+          "equations": [
+            {
+              "label": "按实际吞吐估算设备成本",
+              "mathml": "<mrow><msub><mi>Cost</mi><mi>million</mi></msub><mo>≈</mo><mfrac><mrow><msup><mn>10</mn><mn>6</mn></msup><mo>×</mo><mi>GPU count</mi><mo>×</mo><mi>hourly cost</mi></mrow><mrow><mn>3600</mn><mo>×</mo><mi>measured fleet output tokens/s</mi></mrow></mfrac></mrow>",
+              "explanation": "分母若已经是整组 GPU 的集群吞吐，分子中应乘相同 GPU 数；如果 throughput 是每 GPU 吞吐，则需先统一口径。"
+            },
+            {
+              "label": "测量周期的实际单位成本",
+              "mathml": "<mrow><mi>Cost per million</mi><mo>=</mo><mfrac><mrow><msub><mi>Total cost</mi><mi>period</mi></msub></mrow><mrow><msub><mi>Valid output tokens</mi><mi>period</mi></msub></mrow></mfrac><mo>×</mo><msup><mn>10</mn><mn>6</mn></msup></mrow>",
+              "explanation": "适合做账单复核，天然包含该周期的空闲、低利用率、重试和冗余成本，前提是账单边界完整。"
+            }
+          ],
+          "figure": {
+            "src": "assets/chapters/c01-cost.svg",
+            "alt": "单位 token 成本模型示意：设备/机架/能源与运维等成本构成分子，周期内满足质量和 SLO 的有效输出 token 构成分母。",
+            "caption": "以同一统计周期、同一服务边界计算；示意图没有采用具体币种、设备价格或吞吐数值。"
+          },
+          "workedExamples": [
+            {
+              "title": "单卡设备小时价换算成每百万输出 token 成本",
+              "given": "设备小时价 2 元；实测有效吞吐为 1000 输出 token/s；暂不计其他成本。",
+              "steps": [
+                "每小时生成 1000×3600=3,600,000 个有效输出 token。",
+                "每百万 token 设备成本=2×1,000,000/3,600,000≈0.5556 元。",
+                "如果 1000 token/s 已是包含低利用率和空闲时间的服务实测吞吐，不再额外除以利用率。"
+              ],
+              "conclusion": "这是设备租用成本的简化估算，不包含冗余容量、CPU、网络、电力、运维和质量成本。"
+            },
+            {
+              "title": "利用率到底什么时候应乘进去",
+              "given": "设备满载可持续预测吞吐 2000 token/s，预计有效负载利用率 50%；设备小时价 2 元。",
+              "steps": [
+                "若 2000 token/s 是满载容量预测，则计划吞吐约 2000×0.5=1000 token/s。",
+                "成本约 2×1,000,000/(3600×1000)=0.5556 元/百万 token。",
+                "若改用线上监控直接测到 1000 token/s，利用率影响已经反映在实测分母里，不可再乘 0.5 或除 0.5。"
+              ],
+              "conclusion": "明确区分容量预测模型与真实周期账单模型；同一低利用率只能在一个位置计入一次。"
+            }
+          ],
+          "table": {
+            "caption": "从 GPU kernel 成本走向总拥有成本",
+            "headers": ["成本项", "可能包含", "建议处理方式"],
+            "rows": [
+              ["加速器", "租赁、折旧、备用卡、维护", "按实际可用卡时和服务分摊"],
+              ["主机与网络", "CPU、内存、NIC、交换网络", "明确是否已包含在实例价"],
+              ["能源与设施", "功耗、PUE、机房费用", "仅在账单未包含时单列，避免重复计费"],
+              ["运维冗余", "故障切换、容量预留、监控", "按目标可用性/SLO 计入"],
+              ["研发与运行", "迁移、值班、软件许可", "用年化成本或项目周期摊销并披露假设"]
+            ]
+          }
+        },
+        {
+          "heading": "1.5.2 年化 ROI 的现金流与质量门",
+          "paragraphs": [
+            "加速带来的年化收益不等于 kernel latency 降低百分比乘设备账单。若吞吐增加但请求量不变，收益可能体现为少开机器；若增加的容量带来新增业务，收益可能是新增毛利；若 SLO 变好但峰值容量不变，价值可能是延迟改善而非立即省钱。应先定义收益机制，再将可避免成本、收入、功耗和容量释放换算为年度现金流。",
+            "净年化收益可写为年度可避免成本 + 年度新增贡献 - 年度新增运行成本 - 年化研发/迁移/运维成本。简单 ROI=(年度净收益)/(初始投入)，回收期=初始投入/年度净收益。对于跨多年的项目，应考虑折现率、设备更新、负载增长、利用率和维护成本；不能只用静态单年数字代表长期价值。",
+            "所有经济比较必须设置质量硬门：相同模型能力或经验证的质量等价、同一精度验收规则、同一输入/输出长度分布、同一并发和延迟 SLO。量化后吞吐提高但任务质量下降、输出 token 变短或 P99 超标，不能直接宣称成本优化成功。"
+          ],
+          "equations": [
+            {
+              "label": "简单年化 ROI",
+              "mathml": "<mrow><mi>ROI</mi><mo>=</mo><mfrac><mrow><mi>Annual net benefit</mi></mrow><mrow><mi>Initial investment</mi></mrow></mfrac></mrow>",
+              "explanation": "用于初筛的简化指标；多年项目应进一步做折现现金流和敏感性分析。"
+            },
+            {
+              "label": "回收期（净年收益为正时）",
+              "mathml": "<mrow><mi>Payback time</mi><mo>=</mo><mfrac><mrow><mi>Initial investment</mi></mrow><mrow><mi>Annual net benefit</mi></mrow></mfrac></mrow>",
+              "explanation": "当年度净收益小于或等于零时，公式没有有限正回收期。"
+            }
+          ],
+          "workedExamples": [
+            {
+              "title": "性能收益不能覆盖 SLO 失败",
+              "given": "候选版本吞吐高 30%，但 P99 延迟从 1.8 s 升到 2.4 s，服务 SLO 上限为 2.0 s。",
+              "steps": [
+                "候选版本未通过延迟硬约束，不能作为同服务等级的成本对照。",
+                "可以单独记录吞吐变化，继续分析是否可通过调度/并发使尾延迟回到阈值。",
+                "只有质量、SLO 和错误率全部通过，才能比较单位有效 token 成本。"
+              ],
+              "conclusion": "违反硬门的候选不是成本更低的等价替代。"
+            }
+          ]
+        },
+        {
+          "heading": "1.5.3 敏感性分析：成本模型要暴露假设",
+          "paragraphs": [
+            "成本估算的主要不确定性通常来自负载利用率、有效吞吐、设备价格、输入/输出比例、冗余容量、功耗与服务质量，而不是小数点精度。建立 base/best/worst 三组情景，并对利用率、平均输出长度、P99 目标和单卡小时成本做敏感性分析。结果要表达区间和关键假设，避免把点估算写成精确预测。",
+            "对于在线推理，吞吐受请求到达分布和批处理策略影响。一个平均利用率值无法描述尖峰、低谷、扩容冷启动或冗余部署；可按小时/日的有效 tokens、设备小时和 SLO 通过率计算周期单位成本。对于离线批处理，则可比较固定工作量的总完成时间、设备小时和电费。",
+            "跨模型对比时要统一输出质量和tokenization；不同 tokenizer 下“一个 token”代表的文本量并不相同。需要业务公平比较时，可以增加每百万字符/每百万有效请求等口径，并报告模型评估集与质量指标。"
+          ]
+        }
+      ],
+      "lab": {
+        "title": "实验 1E：建立可审计的每百万 token 成本模型",
+        "goal": "用一份真实测量周期或明确标注的模拟数据，计算成本、给出假设区间，并检验利用率是否被重复计入。",
+        "steps": [
+          "定义服务边界、周期、币种、输入/输出 token 口径、模型质量门和 TTFT/ITL/P99 SLO。",
+          "从账单或明确标注的费率记录加速器、CPU/主机、网络、能源、冗余和许可成本；标明包含/未包含项。",
+          "从同一周期服务日志汇总有效输出 token、请求成功率、TTFT/ITL/P99 和实际集群吞吐。",
+          "计算周期总成本/有效输出 token，并与设备小时价公式交叉校验；核对 cluster GPU 数和 tokens/s 是单卡还是集群口径。",
+          "建立低/基准/高利用率情景；如果用实际实测 throughput，避免再次乘利用率。",
+          "比较 baseline 与候选版本前先验证相同质量和 SLO；将研发投入、迁移成本和年化运维加入 ROI。"
+        ],
+        "acceptance": [
+          "公式的时间、设备数和集群吞吐口径自洽，单位可以约分。",
+          "已实测吞吐不重复修正利用率；预测容量才把计划利用率显式纳入。",
+          "所有成本来源、质量门、SLO、负载分布和情景假设均可审计。"
+        ]
+      },
+      "exercises": [
+        {
+          "question": "4 张 GPU 每张设备小时价 3 元，整组服务实测吞吐为 6000 有效输出 token/s。估算每百万输出 token 的 GPU 租赁成本。",
+          "answer": "每百万成本=10^6×4×3/(3600×6000)=0.5556 元。这里吞吐是整组 4 张卡的集群吞吐，因此分子乘 4；若 6000 是每卡吞吐，则分母也应先乘 4。"
+        },
+        {
+          "question": "某服务把利用率从 40% 提高到 60%，实际 tokens/s 已从线上日志测出。成本公式中应如何体现？",
+          "answer": "若用同一周期的实际总成本除以实际有效 token 总数，利用率已经同时影响分子和分母，无需额外乘/除利用率。若采用满载吞吐预测来估算未来容量，则应把计划利用率明确乘入预测吞吐，并在假设中披露。"
+        },
+        {
+          "question": "GPU 成本降低 25%，但候选模型回答质量不达标，是否可报告成本改善？",
+          "answer": "可以报告“单位设备成本的观测变化”，但不能称为满足同一服务质量的成本优化，也不能据此替代上线版本。成本比较必须先满足相同质量和 SLO 硬门。"
+        }
+      ]
+    }
+  ],
+  "chapterProject": {
+    "title": "综合项目：提交一份可复现的性能与经济性决策报告",
+    "deliverables": [
+      "工作负载说明：模型/算子、shape 分布、dtype、layout、正确性容差、请求与输出长度分布。",
+      "Roofline 账本：峰值来源、目标内存层级、AI 推导、单位、估算流量与实测计数器分栏。",
+      "原始 benchmark 数据：设备与软件版本、命令、脚本 commit、冷启动/稳态、样本、统计区间和干扰说明。",
+      "Nsight Systems 关键路径截图或导出，以及代表 kernel 的 Nsight Compute 证据。",
+      "优化前后同口径的 kernel、模型、服务三层结果；包括吞吐、延迟分位、质量门与错误率。",
+      "总成本模型和 ROI：集群卡数、实测有效吞吐、账单周期、利用率假设、冗余、能源/运维和敏感性分析。",
+      "结论摘要：已证实、已证伪、尚未知的假设分别列出；任何未通过硬门的候选明确拒绝上线。"
+    ],
+    "rubric": [
+      ["正确性与单位", "30%", "公式、FLOPs、字节、时间和成本单位能复算；Roofline 层级匹配。"],
+      ["测量质量", "25%", "原始数据、环境、统计、同步与干扰控制充分。"],
+      ["归因逻辑", "20%", "关键路径和 profiler 证据支持瓶颈判断，不依赖单指标。"],
+      ["服务与成本", "15%", "相同质量/SLO 下比较实际有效吞吐和总成本。"],
+      ["可复现与诚实性", "10%", "他人可重复实验，模拟、理论和实测明确区分。"]
+    ]
+  },
+  "references": [
+    {
+      "title": "NVIDIA CUDA C++ Best Practices Guide",
+      "url": "https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/",
+      "use": "CUDA 性能分析、有效带宽、内存传输与优化实践；以当前版本文档为准。"
+    },
+    {
+      "title": "NVIDIA CUDA C++ Programming Guide",
+      "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/",
+      "use": "CUDA 编程模型、stream/event 顺序、异步执行和设备行为；以当前版本文档为准。"
+    },
+    {
+      "title": "NVIDIA Nsight Compute Profiling Guide",
+      "url": "https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html",
+      "use": "Roofline chart、GPU 指标、计数器与 profiler 的解释边界。"
+    },
+    {
+      "title": "NVIDIA Nsight Systems User Guide",
+      "url": "https://docs.nvidia.com/nsight-systems/UserGuide/index.html",
+      "use": "系统级时间线、CPU/GPU 活动、同步和并发分析。"
+    },
+    {
+      "title": "PyTorch Profiler",
+      "url": "https://docs.pytorch.org/docs/stable/profiler.html",
+      "use": "框架 operator trace 和设备活动采集；具体 API 随 PyTorch 版本变化。"
+    },
+    {
+      "title": "The Roofline Model: A pedagogical tool for program analysis and optimization",
+      "url": "https://doi.org/10.1145/1498765.1498785",
+      "use": "Roofline 模型的原始研究论文；用于理解模型假设和历史背景。"
+    }
+  ],
+  "editorialNote": "本章公式和理论上界可手算复核；示例数值有明确假设。脚本输出和页面示意图不是本站或目标设备的实测性能结论。GPU 型号、计数器和软件版本会改变可观察结果，实践报告应附原始证据。"
+}
